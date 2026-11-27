@@ -18667,11 +18667,11 @@ menu() {
     argo_status=$(check_argo 2>/dev/null)
     warp_status=$(get_warp_menu_status 2>/dev/null || echo degraded)
     case "$warp_status" in
-        enabled) warp_status=$(green "已启用") ;;
-        disabled) warp_status=$(yellow "未启用") ;;
-        stopped) warp_status=$(red "核心未运行") ;;
-        invalid) warp_status=$(red "配置异常") ;;
-        *) warp_status=$(yellow "未配置") ;;
+        enabled) warp_status=$(green "enabled") ;;
+        disabled) warp_status=$(yellow "disabled") ;;
+        stopped) warp_status=$(red "not running") ;;
+        invalid) warp_status=$(red "invalid config") ;;
+        *) warp_status=$(yellow "not configured") ;;
     esac
 
     clear; echo ""

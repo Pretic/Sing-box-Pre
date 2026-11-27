@@ -50,7 +50,7 @@ if grep -nE 'show_warp_status_and_unlocks|get_warp_menu_status' "$script" | \
 fi
 
 grep -Fq 'not configured' "$script" || fail 'not configured status is missing'
-grep -Fq '核心未运行' "$script" || fail 'stopped core status is missing'
+grep -Fq 'stopped) warp_status=$(red "not running")' "$script" || fail 'stopped core status is missing'
 
 chatgpt_block=$(sed -n '/^check_unlock_chatgpt() {/,/^check_unlock_gemini() {/p' "$script")
 grep -Fq '%{http_code}' <<< "$chatgpt_block" || \
