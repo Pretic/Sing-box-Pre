@@ -132,11 +132,11 @@ source_sha="$(sha256sum "$source_cfy" | awk '{print $1}')"
 # Production defaults stay immutable: future edits must deliberately update
 # both the full commit URL and its reviewed content digest.
 assert_equal \
-    'https://raw.githubusercontent.com/Pretic/Pre-cfy/bd839a59a74d899982957e689ee4d349ec723343/cfy.sh' \
+    'https://raw.githubusercontent.com/Pretic/Pre-cfy/c5ae80fead437881e5e33189e1c0c5c4a6bf349c/cfy.sh' \
     "$(cfy_download_url)" \
     'default cfy download URL pin'
 assert_equal \
-    '1d37ef484137a8005d2fcdafd4f4f883af8bb43fd10cd5ee45c4522276b5f6a0' \
+    '4513e5a8bb1c93526e1444ea7a5feed7e26cb4473134b93334dfa54acff8e856' \
     "$(cfy_expected_download_sha256)" \
     'default cfy download SHA-256 pin'
 

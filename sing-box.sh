@@ -18404,11 +18404,11 @@ cfy_executable_path() {
 }
 
 cfy_download_url() {
-    printf '%s\n' "${SB_CFY_DOWNLOAD_URL:-https://raw.githubusercontent.com/Pretic/Pre-cfy/bd839a59a74d899982957e689ee4d349ec723343/cfy.sh}"
+    printf '%s\n' "${SB_CFY_DOWNLOAD_URL:-https://raw.githubusercontent.com/Pretic/Pre-cfy/c5ae80fead437881e5e33189e1c0c5c4a6bf349c/cfy.sh}"
 }
 
 cfy_expected_download_sha256() {
-    printf '%s\n' "${SB_CFY_DOWNLOAD_SHA256:-1d37ef484137a8005d2fcdafd4f4f883af8bb43fd10cd5ee45c4522276b5f6a0}"
+    printf '%s\n' "${SB_CFY_DOWNLOAD_SHA256:-4513e5a8bb1c93526e1444ea7a5feed7e26cb4473134b93334dfa54acff8e856}"
 }
 
 validate_cfy_target_path() {
