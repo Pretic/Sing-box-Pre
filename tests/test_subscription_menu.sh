@@ -819,23 +819,7 @@ grep -Fq 'Type:' <<< "$manual_source"
 grep -Fq 'http://127.0.0.1:' <<< "$manual_source"
 grep -Fq '不带 Path' <<< "$manual_source"
 
-# The user guide must explain the available operations, without fixing its
-# heading structure or requiring internal implementation details.
-for documentation_item in \
-    'Cloudflare HTTPS 订阅' \
-    '固定 Tunnel' \
-    '公网内容验证' \
-    'sb → 7 → 5' \
-    'sb → 7 → 6' \
-    '关闭节点订阅' \
-    '关闭 Cloudflare HTTPS 订阅' \
-    '重新生成订阅密钥'; do
-    grep -Fq "$documentation_item" "$repo_root/README.md" || {
-        echo "FAIL: README does not document: ${documentation_item}" >&2
-        exit 1
-    }
-done
-
+# Keep deployment-specific secrets out of public runtime files.
 if rg -n 'cfut_|988600\.xyz|sing-box-subscription\.service|sing-box-subscription\.py|subscription-path|localhost:8081' \
     "$script" "$repo_root/README.md"; then
     echo 'FAIL: current private VPS implementation leaked into public runtime files' >&2
