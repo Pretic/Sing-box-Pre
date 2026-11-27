@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
-ensure_warp_adapter() { return 0; }
+ensure_warp_adapter() { echo 'unexpected optional WARP adapter download during node installation' >&2; return 1; }
 prepare_low_memory_config_mutation() { return 0; }
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

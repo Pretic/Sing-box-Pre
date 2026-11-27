@@ -28,7 +28,7 @@ fi
 grep -Fq -- '--Nginx 状态:' <<< "$menu_source"
 
 argo_source="$(extract_function manage_argo)"
-grep -Fq '是否同时配置 Cloudflare HTTPS 订阅？[y/N]' <<< "$argo_source" || {
+grep -Fq '是否同时配置 Cloudflare HTTPS 订阅？[Y/n]' <<< "$argo_source" || {
     echo 'FAIL: fixed Tunnel flow does not offer the optional HTTPS subscription setup' >&2
     exit 1
 }
@@ -42,9 +42,9 @@ grep -Fq '_disable_cf_https_subscription_locked' <<< "$quick_transition_source" 
     echo 'FAIL: quick Tunnel transaction does not remove the active HTTPS route' >&2
     exit 1
 }
-grep -Fq '原服务、凭据、订阅与 HTTPS 状态已恢复' <<< "$argo_source" && \
-grep -Fq '自动回滚不完整' <<< "$argo_source" || {
-    echo 'FAIL: switching to a quick Tunnel does not distinguish complete and incomplete rollback' >&2
+grep -Fq '已保留恢复材料' <<< "$argo_source" && \
+grep -Fq 'HTTPS 订阅保持关闭' <<< "$quick_transition_source" || {
+    echo 'FAIL: switching to a quick Tunnel hides the HTTPS shutdown or recovery state' >&2
     exit 1
 }
 
@@ -511,6 +511,11 @@ for function_name in \
     get_nginx_subscription_port \
     get_nginx_subscription_paths \
     classify_nginx_subscription_config \
+    select_nginx_http_subscription_path \
+    resolve_subscription_source_url \
+    resolve_installed_subscription_source_url \
+    verify_started_https_subscription \
+    upgrade_nginx_subscription_cache \
     backup_subscription_frontend_snapshot \
     subscription_frontend_snapshot_file_digest \
     verify_subscription_frontend_snapshot_baseline \
@@ -811,16 +816,17 @@ manual_source="$(extract_function print_manual_https_route)"
 grep -Fq 'Hostname:' <<< "$manual_source"
 grep -Fq 'Path:' <<< "$manual_source"
 grep -Fq 'Type:' <<< "$manual_source"
-grep -Fq 'http://localhost:' <<< "$manual_source"
+grep -Fq 'http://127.0.0.1:' <<< "$manual_source"
+grep -Fq '不带 Path' <<< "$manual_source"
 
 # The user guide must explain the available operations, without fixing its
 # heading structure or requiring internal implementation details.
 for documentation_item in \
     'Cloudflare HTTPS 订阅' \
-    '默认提供 HTTP 订阅' \
-    '自己的 Cloudflare 域名' \
-    '查看订阅链接与详细状态' \
-    '配置 Cloudflare HTTPS 订阅' \
+    '固定 Tunnel' \
+    '公网内容验证' \
+    'sb → 7 → 5' \
+    'sb → 7 → 6' \
     '关闭节点订阅' \
     '关闭 Cloudflare HTTPS 订阅' \
     '重新生成订阅密钥'; do

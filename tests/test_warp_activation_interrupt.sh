@@ -2,7 +2,7 @@
 set -euo pipefail
 warp_use_serial_probe() { return 1; }
 script="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/sing-box.sh"
-for f in warp_activation_generation extract_warp_endpoint warp_endpoint_is_valid activate_warp_candidate _activate_warp_candidate_locked rollback_warp_activation_files render_warp_route_family remove_warp_activation_backup; do
+for f in warp_activation_generation extract_warp_endpoint warp_endpoint_is_valid activate_warp_candidate _activate_warp_candidate_locked rollback_warp_activation_files render_warp_route_family remove_warp_activation_backup write_warp_status_cache; do
     source <(sed -n "/^${f}() {/,/^}/p" "$script")
 done
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
@@ -14,8 +14,11 @@ singbox_service_is_active() { return "${STOPPED:-0}"; }
 restart_singbox_checked() { echo restart >> "$d/events"; }
 singbox_service_is_stably_active() { return 0; }
 validate_singbox_config() { return 0; }
-verify_activated_warp() { return "${VERIFY_RC:-0}"; }
-write_warp_status_cache() { :; }
+verify_activated_warp() {
+    if [[ "${3:-4}" == 6 ]]; then WARP_PROBE_IP=2001:db8::30; else WARP_PROBE_IP=198.51.100.30; fi
+    WARP_PROBE_STATE=on
+    return "${VERIFY_RC:-0}"
+}
 delete_warp_registration() { echo delete >> "$d/events"; }
 reset() {
     printf '{"type":"wireguard","tag":"wireguard-out","address":["172.16.0.2/32"],"private_key":"old","peers":[{"address":"engage.cloudflareclient.com","port":2408,"public_key":"peer","allowed_ips":["0.0.0.0/0"],"reserved":[1,2,3]}]}' > "$conf_dir/warp/endpoint.json"
@@ -50,6 +53,8 @@ activate_warp_candidate "$candidate" '' '' 6
 jq -e '.id=="new"' "$conf_dir/warp/account.json" >/dev/null
 [[ "$(cat "$conf_dir/warp/preferred-family")" == 6 ]]
 [[ "$(grep -c '^delete$' "$d/events")" == 1 ]]
+[[ "$(cat "$candidate/activated-ip")" == 2001:db8::30 && "$(stat -c %a "$candidate/activated-ip")" == 600 ]]
+jq -e '.ip=="2001:db8::30" and .family=="6" and .warp=="on"' "$conf_dir/warp/status.json" >/dev/null
 echo 'WARP activation interruption restores identity, route and family; stopped service remains stopped.'
 
 # A candidate staged against an old identity/config cannot overwrite a new edit.

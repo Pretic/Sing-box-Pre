@@ -9,6 +9,9 @@ require_warp_candidate_memory() { return 0; }
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 script="${repo_root}/sing-box.sh"
+for helper in is_valid_ipv4_address is_valid_ipv6_address is_valid_endpoint_hostname validate_port_value warp_bootstrap_ip_valid; do
+    source <(sed -n "/^${helper}() {/,/^}/p" "$script")
+done
 
 fail() {
     echo "FAIL: $*" >&2

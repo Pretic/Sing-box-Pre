@@ -3,7 +3,7 @@
 # =========================
 # 老王sing-box四合一安装脚本
 # vless-version-reality|vless-ws-tls(tunnel)|hysteria2|tuic5|[可额外添加Anytls，socks5，ss2022等协议]
-# 最后更新时间: 2026.9.19[正式核心WARP验证、双栈分流与安全更新]
+# 最后更新时间: 2026.11.28
 # =========================
 
 export LANG=en_US.UTF-8
@@ -2037,13 +2037,13 @@ manage_packages() {
 get_realip() {
     local ip v6
 
-    ip=$(curl -4 -sm 2 ip.sb | tr -d '\r\n') || true
-    ipv6() { curl -6 -sm 2 ip.sb | tr -d '\r\n'; }
+    ip=$(get_public_ipv4) || true
 
     if [ -n "$ip" ]; then
-        if curl -4 -sm 2 http://ipinfo.io/org | grep -qE 'Cloudflare|UnReal|AEZA|Andrei'; then
-            v6=$(ipv6 || true)
-            [ -n "$v6" ] && echo "[$v6]" && return 0
+        if curl -q -4 --noproxy '*' -fsS --connect-timeout 2 --max-time 2 \
+            https://ipinfo.io/org 2>/dev/null | grep -qE 'Cloudflare|UnReal|AEZA|Andrei'; then
+            v6=$(get_public_ipv6 || true)
+            [ -n "$v6" ] && echo "$v6" && return 0
             echo "$ip"
             return 0
         fi
@@ -2054,8 +2054,8 @@ get_realip() {
         fi
     fi
 
-    v6=$(ipv6 || true)
-    [ -n "$v6" ] && echo "[$v6]" && return 0
+    v6=$(get_public_ipv6 || true)
+    [ -n "$v6" ] && echo "$v6" && return 0
     [ -n "$ip" ] && echo "$ip" && return 0
     return 1
 }
@@ -2174,7 +2174,8 @@ verify_https_subscription() {
     chmod 700 "$tmp_dir" 2>/dev/null || true
     remote_file="${tmp_dir}/remote-subscription.txt"
 
-    if ! "$curl_bin" -fsS --compressed --retry 2 --connect-timeout 10 --max-time 30 \
+    if ! "$curl_bin" -q -fsS --noproxy '*' --proto '=https' --compressed \
+        --retry 1 --retry-max-time 20 --connect-timeout 5 --max-time 15 \
         -o "$remote_file" "$url"; then
         rm -rf "$tmp_dir"
         return 1
@@ -2200,30 +2201,36 @@ print_manual_https_route() {
     green "Hostname: ${purple}${domain}${re}"
     green "Path:     ${purple}${path_regex}${re}"
     green "Type:     ${purple}HTTP${re}"
-    green "URL:      ${purple}http://localhost:${port}${re}\n"
+    green "URL:      ${purple}http://127.0.0.1:${port}${re}\n"
+    yellow "若同一域名已有不带 Path 的节点路由，请把这条精确路径路由放在它前面，并保留原节点路由。"
 }
 
 show_subscription_status() {
-    local config_file="/etc/nginx/conf.d/sing-box.conf"
-    local port http_path source_url host tunnel_mode
+    local config_file="${NGINX_SUBSCRIPTION_CONF:-/etc/nginx/conf.d/sing-box.conf}"
+    local port http_path source_url tunnel_mode nginx_state
 
     load_subscription_state
-    host=$(get_subscription_host 2>/dev/null || true)
     port=$(get_nginx_subscription_port "$config_file" 2>/dev/null || true)
     http_path=$(select_nginx_http_subscription_path "$config_file" 2>/dev/null || true)
-    source_url=$(resolve_installed_subscription_source_url "$host" "$config_file" 2>/dev/null || true)
+    source_url=$(resolve_installed_subscription_source_url "" "$config_file" 2>/dev/null || true)
     tunnel_mode=$(detect_argo_tunnel_mode 2>/dev/null || printf 'unknown')
+    nginx_state=$(query_nginx_service_state 2>/dev/null || printf 'unknown')
 
     clear; echo ""
     green "=== 节点订阅详细状态 ===\n"
     green "Nginx 端口: ${purple}${port:-未配置}${re}"
+    case "$nginx_state" in
+        active) green "订阅服务: 运行中" ;;
+        inactive) yellow "订阅服务: 已停止；HTTP 和 HTTPS 暂不响应" ;;
+        *) yellow "订阅服务: 无法确认运行状态" ;;
+    esac
     green "HTTP 路径: ${purple}${http_path:-未配置}${re}"
     green "Tunnel 类型: ${purple}${tunnel_mode}${re}"
     if [ "$SUB_HTTPS_ENABLED" = 1 ]; then
-        green "HTTPS 状态: ${purple}已验证${re}"
+        green "HTTPS 状态: ${purple}已配置${re}"
         green "HTTPS 域名: ${purple}${SUB_HTTPS_DOMAIN}${re}"
         green "域名模式: ${purple}${SUB_HTTPS_DOMAIN_MODE}${re}"
-        green "验证时间: ${purple}${SUB_HTTPS_VERIFIED_AT}${re}\n"
+        green "最近内容验证: ${purple}${SUB_HTTPS_VERIFIED_AT}${re}\n"
     else
         yellow "HTTPS 状态: 未启用或未通过验证\n"
     fi
@@ -2233,21 +2240,39 @@ show_subscription_status() {
     yellow "使用第三方转换链接时，转换服务能够看到原始订阅 URL 和其中的随机密钥。\n"
 }
 
-get_public_ipv4() {
-    local ip
+query_public_ip() {
+    local family="${1:-}" url ip
+    local -a sources
 
-    ip=$(curl -4 -sm 2 ip.sb | tr -d '\r\n') || true
-    [ -z "$ip" ] && ip=$(curl -4 -sm 2 https://api.ipify.org | tr -d '\r\n') || true
-    [ -n "$ip" ] || return 1
-    echo "$ip"
+    case "$family" in
+        4) sources=(https://api.ipify.org https://ipv4.icanhazip.com) ;;
+        6) sources=(https://api64.ipify.org https://ipv6.icanhazip.com) ;;
+        *) return 1 ;;
+    esac
+    for url in "${sources[@]}"; do
+        # Query this host's egress, never an inherited HTTP proxy. Reject HTTP
+        # errors and non-address bodies before considering a source usable.
+        if ! ip=$(curl -q "-$family" --noproxy '*' -fsS --connect-timeout 2 \
+            --max-time 2 --max-filesize 128 "$url" 2>/dev/null); then
+            continue
+        fi
+        ip="${ip%$'\r'}"
+        if "is_valid_ipv${family}_address" "$ip"; then
+            printf '%s\n' "$ip"
+            return 0
+        fi
+    done
+    return 1
+}
+
+get_public_ipv4() {
+    query_public_ip 4
 }
 
 get_public_ipv6() {
     local ip
 
-    ip=$(curl -6 -sm 2 ip.sb | tr -d '\r\n') || true
-    [ -z "$ip" ] && ip=$(curl -6 -sm 2 https://api64.ipify.org | tr -d '\r\n') || true
-    [ -n "$ip" ] || return 1
+    ip=$(query_public_ip 6) || return 1
     format_url_host "$ip"
 }
 
@@ -5563,18 +5588,7 @@ EOF
     "cache_file": {"enabled": true, "path": "${work_dir}/cache.db"}
   },
   "route": {
-    "rule_set": [
-      {"tag":"gemini","type":"remote","format":"binary","url":"https://main.ssss.nyc.mn/gemini.srs","download_detour":"direct"},
-      {"tag":"claude","type":"remote","format":"binary","url":"https://main.ssss.nyc.mn/claude.srs","download_detour":"direct"},
-      {"tag":"openai","type":"remote","format":"binary","url":"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/openai.srs","download_detour":"direct"},
-      {"tag":"tiktok","type":"remote","format":"binary","url":"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/tiktok.srs","download_detour":"direct"},
-      {"tag":"twitter","type":"remote","format":"binary","url":"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/twitter.srs","download_detour":"direct"},
-      {"tag":"google","type":"remote","format":"binary","url":"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/google.srs","download_detour":"direct"},
-      {"tag":"telegram","type":"remote","format":"binary","url":"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/telegram.srs","download_detour":"direct"},
-      {"tag":"youtube","type":"remote","format":"binary","url":"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/youtube.srs","download_detour":"direct"},
-      {"tag":"netflix","type":"remote","format":"binary","url":"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo-lite/geosite/netflix.srs","download_detour":"direct"},
-      {"tag":"streaming","type":"remote","format":"binary","url":"https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-entertainment.srs","download_detour":"direct"}
-    ],
+    "rule_set": [],
     "rules": [],
     "final": "direct"
   }
@@ -5857,6 +5871,7 @@ render_nginx_subscription_location() {
     cat << EOF
     location = ${path} {
         alias /etc/sing-box/sub.txt;
+        open_file_cache off;
         default_type 'text/plain; charset=utf-8';
         add_header Cache-Control "private, no-store";
         add_header X-Content-Type-Options nosniff;
@@ -5957,14 +5972,25 @@ classify_nginx_subscription_config() {
         "$port" "${paths[0]}" "$https_path" 1); then
         return 0
     fi
+    # Adopt only the exact older template, which predates the explicit cache
+    # override. The next managed rewrite upgrades it without claiming custom
+    # server blocks or relaxing the rest of the ownership check.
+    if cmp -s -- "$config_file" <(render_nginx_subscription_server \
+        "$port" "${paths[0]}" "$https_path" 0 | sed '/^        open_file_cache off;$/d'); then
+        return 0
+    fi
+    if cmp -s -- "$config_file" <(render_nginx_subscription_server \
+        "$port" "${paths[0]}" "$https_path" 1 | sed '/^        open_file_cache off;$/d'); then
+        return 0
+    fi
     return 2
 }
 
 # Validate the script-owned Nginx server together with its persisted state.
 # One HTTP-only path may be a legacy install with no state file.  A managed
-# state file must match that path exactly.  Two paths are accepted only when a
-# complete enabled HTTPS state names both paths, preventing a stale origin from
-# being started or rewritten after state loss.
+# state file must match that path exactly. HTTPS may use that same path on a
+# separate hostname, or a second path when sharing the node hostname. Both
+# require complete matching state before the origin can be started or changed.
 validate_managed_subscription_runtime() {
     local config_file="${1:-${NGINX_SUBSCRIPTION_CONF:-/etc/nginx/conf.d/sing-box.conf}}"
     local expected_mode="${2:-any}"
@@ -5986,15 +6012,20 @@ validate_managed_subscription_runtime() {
     load_subscription_state
 
     if [ "${#paths[@]}" -eq 1 ]; then
-        [ "$expected_mode" != https ] || return 2
         if [ "$state_exists" -eq 0 ]; then
+            [ "$expected_mode" != https ] || return 2
             return 0
         fi
-        [ "$SUB_HTTPS_ENABLED" = 0 ] || return 2
         [ "$SUB_HTTP_PATH" = "${paths[0]}" ] || return 2
         is_valid_subscription_token "$SUB_TOKEN" || return 2
         token_from_http="${paths[0]##*/}"
         [ "$SUB_TOKEN" = "$token_from_http" ] || return 2
+        if [ "$SUB_HTTPS_ENABLED" = 1 ]; then
+            [ "$expected_mode" != http ] || return 2
+            [ "$SUB_HTTPS_PATH" = "${paths[0]}" ] || return 2
+        else
+            [ "$expected_mode" != https ] || return 2
+        fi
         return 0
     fi
 
@@ -6027,9 +6058,14 @@ resolve_installed_subscription_source_url() {
     local config_file="${2:-${NGINX_SUBSCRIPTION_CONF:-/etc/nginx/conf.d/sing-box.conf}}"
     local port path
 
+    load_subscription_state
+    if [ "${SUB_HTTPS_ENABLED:-0}" = 1 ] && [ -n "${SUB_HTTPS_VERIFIED_AT:-}" ]; then
+        build_https_subscription_url "$SUB_HTTPS_DOMAIN" "$SUB_HTTPS_PATH"
+        return $?
+    fi
     port=$(get_nginx_subscription_port "$config_file") || return 1
     path=$(select_nginx_http_subscription_path "$config_file") || return 1
-    load_subscription_state
+    [ -n "$host" ] || host=$(get_subscription_host) || return 1
     resolve_subscription_source_url "$host" "$port" "$path"
 }
 
@@ -6040,7 +6076,7 @@ apply_nginx_subscription_config() {
     local config_file="${5:-${NGINX_SUBSCRIPTION_CONF:-/etc/nginx/conf.d/sing-box.conf}}"
     local config_dir tmp_file backup_file had_config=0
     local preserve_service_state="${4:-start}"
-    local has_ipv6=0 init_system
+    local has_ipv6=0 init_system validation_output
 
     command_exists nginx || { red "nginx未安装，无法配置订阅服务"; return 1; }
     case "$preserve_service_state" in 0|1|start) ;; *) return 1 ;; esac
@@ -6064,7 +6100,8 @@ apply_nginx_subscription_config() {
     fi
     mv -f "$tmp_file" "$config_file" || return 1
 
-    if ! nginx -t > /dev/null 2>&1; then
+    if ! validation_output=$(nginx -t 2>&1); then
+        red "Nginx 配置检查失败：${validation_output}" >&2
         if [ "$had_config" = 1 ]; then
             cp -p "$backup_file" "$config_file"
         else
@@ -6106,6 +6143,20 @@ apply_nginx_subscription_config() {
     esac
 
     return 0
+}
+
+upgrade_nginx_subscription_cache() {
+    local config_file="$1" was_active="${2:-0}" port
+    local -a paths=()
+
+    classify_nginx_subscription_config "$config_file" || return 1
+    grep -Fqx '        open_file_cache off;' "$config_file" && return 0
+    port=$(get_nginx_subscription_port "$config_file") || return 1
+    mapfile -t paths < <(get_nginx_subscription_paths "$config_file")
+    # Ownership classification above admits only the exact historical
+    # template. Reuse normal validation/reload/rollback for its cache upgrade.
+    apply_nginx_subscription_config "$port" "${paths[0]}" "${paths[1]:-}" \
+        "$was_active" "$config_file"
 }
 
 # Capture every local file and service state owned by the subscription
@@ -9246,6 +9297,7 @@ create_shortcut() {
     local manager_dir="${shortcut_root}/usr/local/lib/sing-box-pre"
     local manager_file="${manager_dir}/sing-box.sh"
     local manager_source="${MANAGER_SOURCE_SCRIPT:-${BASH_SOURCE[0]}}"
+    local manager_tmp
     local wrapper_target='/etc/sing-box/sb.sh'
     local manager_target='/usr/local/lib/sing-box-pre/sing-box.sh'
     local singbox_target='/etc/sing-box/sing-box'
@@ -9253,10 +9305,26 @@ create_shortcut() {
     local usr_sb="${usr_bin_dir}/sb"
     local singbox_link="${local_bin_dir}/sing-box"
 
-    [ -r "$manager_source" ] || return 1
-    bash -n "$manager_source" || return 1
+    [ ! -L "$manager_dir" ] || return 1
+    if [ -e "$manager_file" ] || [ -L "$manager_file" ]; then
+        [ -f "$manager_file" ] && [ ! -L "$manager_file" ] || return 1
+    fi
     mkdir -p "$wrapper_dir" "$manager_dir" "$local_bin_dir" "$usr_bin_dir" || return 1
-    install -m 700 "$manager_source" "$manager_file" || return 1
+    if [ -f "$manager_source" ] && [ -s "$manager_source" ]; then
+        [ -r "$manager_source" ] && bash -n "$manager_source" || return 1
+        manager_tmp=$(mktemp "${manager_dir}/.sing-box.sh.install.XXXXXX") || return 1
+        if ! install -m 700 "$manager_source" "$manager_tmp" ||
+           [ ! -s "$manager_tmp" ] || ! bash -n "$manager_tmp" ||
+           ! mv -fT -- "$manager_tmp" "$manager_file"; then
+            rm -f -- "$manager_tmp"
+            return 1
+        fi
+    else
+        # The documented bash <(curl ...) entry is a consumed pipe, not a
+        # reusable source file. Fetch a complete, validated manager before
+        # changing any wrapper; never install the pipe's empty remainder.
+        update_local_manager "$shortcut_root" || return 1
+    fi
     if [ -n "$shortcut_root" ]; then
         manager_target="$manager_file"
         wrapper_target="$wrapper_file"
@@ -9269,7 +9337,7 @@ create_shortcut() {
     if ! remove_legacy_sb_binary_aliases "$shortcut_root"; then
         yellow "未能安全清理旧版 sb 核心程序别名，请检查 root 的 shell 配置。\n"
     fi
-    if [ -x "$manager_file" ] && [ -x "$wrapper_file" ] && \
+    if [ -s "$manager_file" ] && [ -x "$manager_file" ] && [ -x "$wrapper_file" ] && \
        [ "$(readlink "$local_sb" 2>/dev/null)" = "$wrapper_target" ] && \
        [ "$(readlink "$usr_sb" 2>/dev/null)" = "$wrapper_target" ] && \
        [ "$(readlink "$singbox_link" 2>/dev/null)" = "$singbox_target" ]; then
@@ -9427,11 +9495,8 @@ update_local_manager() {
         rm -f "$tmp_file"
         return 1
     fi
-    if ! ensure_warp_adapter "$install_root"; then
-        rm -f "$tmp_file"
-        red "配套组件更新失败，现有 sb 管理脚本保持不变。"
-        return 1
-    fi
+    # WARP registration prepares its verified adapter on demand. Updating the
+    # node manager must also work when that optional download is unavailable.
     if [ -e "$manager_file" ]; then
         previous_tmp=$(mktemp "${manager_dir}/.sing-box.sh.previous.XXXXXX") || {
             rm -f "$tmp_file"
@@ -9594,7 +9659,8 @@ run_install_flow() {
         red "依赖安装失败，安装中止。"
         return 1
     }
-    ensure_warp_adapter || { red "配套组件下载失败，未继续节点安装；稍后重试即可。"; return 1; }
+    # Basic nodes do not use the WARP registration adapter. Its first actual
+    # registration downloads and verifies the pinned component when needed.
     if prepare_partial_install_resume "$init_system"; then
         resuming_partial_install=1
         yellow "检测到由本脚本管理的未完成安装，继续生成订阅与收尾配置。"
@@ -9727,7 +9793,14 @@ interactive_install() {
         return 1
     fi
 
-    run_install_flow
+    run_install_flow || return $?
+    if [ "${ARGO_FIXED_READY:-0}" = 1 ] && [ -t 0 ]; then
+        local enable_https_subscription
+        reading "是否同时配置 Cloudflare HTTPS 订阅？[Y/n]: " enable_https_subscription
+        if [[ -z "$enable_https_subscription" || "$enable_https_subscription" =~ ^[Yy]$ ]]; then
+            configure_cf_https_subscription || return $?
+        fi
+    fi
 }
 
 # Non-interactive uninstall (-u); keeps nginx unless PURGE_NGINX=1 or --purge-nginx is used.
@@ -10026,6 +10099,38 @@ change_config() {
     esac
 }
 
+get_fixed_argo_subscription_domain() {
+    local mode="${1:-}" domain=''
+    local source_file="${client_dir:-${work_dir}/url.txt}"
+
+    case "$mode" in
+        local)
+            # Ignore an existing managed subscription rule; it may use a
+            # separate hostname from the actual node's catch-all rule.
+            domain=$(awk '
+                /# sing-box-subscription:start/ { managed=1; next }
+                /# sing-box-subscription:end/ { managed=0; next }
+                !managed && /^[[:space:]]*-[[:space:]]+hostname:/ {
+                    sub(/^[[:space:]]*-[[:space:]]+hostname:[[:space:]]*/, "")
+                    sub(/[[:space:]]+$/, "")
+                    print; exit
+                }
+            ' "${work_dir}/tunnel.yml" 2>/dev/null) || return 1
+            ;;
+        remote)
+            [ -f "$source_file" ] && [ ! -L "$source_file" ] || return 1
+            domain=$(sed -n '/^vless:\/\/.*path=%2Fvless-argo/ {
+                s/.*[?&]sni=\([^&#]*\).*/\1/p
+            }' "$source_file" | tr '[:upper:]' '[:lower:]' | sort -u) || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    domain="${domain,,}"
+    is_valid_subscription_domain "$domain" || return 1
+    case "$domain" in *.trycloudflare.com) return 1 ;; esac
+    printf '%s\n' "$domain"
+}
+
 _configure_cf_https_subscription_locked() {
     local force_rotate="${1:-0}"
     local tunnel_mode domain_mode domain choice token port http_path https_path path_regex https_url
@@ -10066,16 +10171,12 @@ _configure_cf_https_subscription_locked() {
             *) red "无效的域名模式"; return 1 ;;
         esac
 
-        if [ "$domain_mode" = reuse ] && [ "$tunnel_mode" = local ]; then
-            domain=$(sed -n 's/^[[:space:]]*- hostname:[[:space:]]*\([^[:space:]]*\).*/\1/p' \
-                "${work_dir}/tunnel.yml" | head -1)
-            if ! is_valid_subscription_domain "$domain"; then
-                reading "未能读取固定 Argo 域名，请输入现有 Argo 域名: " domain
-            else
+        if [ "$domain_mode" = reuse ]; then
+            if domain=$(get_fixed_argo_subscription_domain "$tunnel_mode"); then
                 green "将复用固定 Argo 域名：${purple}${domain}${re}"
+            else
+                reading "未能读取固定 Argo 域名，请输入 Cloudflare 中现有的固定 Argo 域名: " domain
             fi
-        elif [ "$domain_mode" = reuse ]; then
-            reading "请输入 Cloudflare 中现有的固定 Argo 域名: " domain
         else
             reading "请输入你自己的独立订阅域名（例如 sub.example.com）: " domain
         fi
@@ -10562,9 +10663,10 @@ update_cf_https_subscription_origin() {
     [ "$operation_status" -eq 0 ] || return "$operation_status"
     if [ "$verify_mode" = 1 ]; then
         SUB_HTTPS_VERIFIED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    else
-        SUB_HTTPS_VERIFIED_AT=''
     fi
+    # A stopped origin cannot be checked over the Internet. Its public URL is
+    # unchanged, so retain the last successful check; starting it verifies the
+    # current origin before reporting success.
     save_subscription_state || return 2
 }
 
@@ -10988,6 +11090,30 @@ stop_subscription_service_transaction() {
     finish_transaction_release "$status" release_proxy_transaction_lock
 }
 
+verify_started_https_subscription() {
+    local was_active="${1:-0}" https_url
+
+    load_subscription_state
+    [ "${SUB_HTTPS_ENABLED:-0}" = 1 ] || return 0
+    https_url=$(build_https_subscription_url "$SUB_HTTPS_DOMAIN" "$SUB_HTTPS_PATH") || return 2
+    if ! verify_https_subscription "$https_url"; then
+        red "HTTPS 订阅内容验证失败，请检查固定 Tunnel 的精确路径路由和本机 Nginx 回源。"
+        if [ "$was_active" = 0 ]; then
+            stop_nginx_checked || return 2
+            yellow "已恢复订阅服务原先的停止状态。"
+        fi
+        return 1
+    fi
+    SUB_HTTPS_VERIFIED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    if ! save_subscription_state; then
+        if [ "$was_active" = 0 ]; then
+            stop_nginx_checked || return 2
+        fi
+        red "HTTPS 内容验证已通过，但无法保存最近验证时间；请检查订阅状态文件。"
+        return 2
+    fi
+}
+
 _start_subscription_service_locked() {
     local config_file="${NGINX_SUBSCRIPTION_CONF:-/etc/nginx/conf.d/sing-box.conf}"
     local http_path link token server_ip sub_port input_port conflict_status config_status
@@ -11030,8 +11156,12 @@ _start_subscription_service_locked() {
         return 2
     fi
 
-    server_ip=$(get_subscription_host) || return 1
-    [ -n "$server_ip" ] || return 1
+    if [ "$config_status" -eq 0 ]; then
+        link=$(resolve_installed_subscription_source_url "" "$config_file") || return 1
+    else
+        server_ip=$(get_subscription_host) || return 1
+        [ -n "$server_ip" ] || return 1
+    fi
 
     if [ "$config_status" -eq 0 ]; then
         current_config_digest=$(subscription_frontend_snapshot_file_digest "$config_file") || return 2
@@ -11043,8 +11173,11 @@ _start_subscription_service_locked() {
             red "订阅配置在主机信息获取期间发生变化，已拒绝启动。"
             return 2
         fi
+        nginx_service_is_active && nginx_was_active=1
+        upgrade_nginx_subscription_cache "$config_file" "$nginx_was_active" || return 1
         start_nginx || return 1
         nginx_service_is_active || return 1
+        verify_started_https_subscription "$nginx_was_active" || return $?
     else
         token=$(generate_subscription_token) || { red "订阅密钥生成失败"; return 1; }
         http_path="/$token"
@@ -11186,7 +11319,7 @@ _start_subscription_service_locked() {
         fi
     fi
 
-    [ -n "${link:-}" ] || link=$(build_http_subscription_url "$server_ip" "$sub_port" "$http_path") || return 1
+    [ -n "${link:-}" ] || link=$(resolve_installed_subscription_source_url "${server_ip:-}" "$config_file") || return 1
     green "\n已开启节点订阅\n节点订阅链接：${purple}${link}${re}\n"
 }
 
@@ -11201,7 +11334,20 @@ start_subscription_service_transaction() {
 }
 
 _restart_subscription_service_locked() {
-    restart_nginx
+    local config_file="${NGINX_SUBSCRIPTION_CONF:-/etc/nginx/conf.d/sing-box.conf}"
+    local nginx_was_active=0 link
+
+    validate_managed_subscription_runtime "$config_file" any || {
+        red "Nginx 订阅配置与订阅状态不一致，已拒绝重启。"
+        return 1
+    }
+    nginx_service_is_active && nginx_was_active=1
+    upgrade_nginx_subscription_cache "$config_file" "$nginx_was_active" || return 1
+    restart_nginx || return 1
+    nginx_service_is_active || return 1
+    verify_started_https_subscription "$nginx_was_active" || return $?
+    link=$(resolve_installed_subscription_source_url "" "$config_file") || return 1
+    green "订阅服务已重启，当前订阅链接：${purple}${link}${re}"
 }
 
 restart_subscription_service_transaction() {
@@ -11217,6 +11363,7 @@ restart_subscription_service_transaction() {
 disable_open_sub() {
     local singbox_installed=$?
     local action_rc=0
+    local config_file="${NGINX_SUBSCRIPTION_CONF:-/etc/nginx/conf.d/sing-box.conf}"
     check_singbox &>/dev/null; singbox_installed=$?
     if [ $singbox_installed -eq 2 ]; then
         yellow "sing-box 尚未安装！"; sleep 1; menu; return
@@ -11268,18 +11415,16 @@ disable_open_sub() {
                 done
             done
             green "新的订阅端口为：${purple}${sub_port}${re}"
-            if change_subscription_port_transaction "/etc/nginx/conf.d/sing-box.conf" \
+            if change_subscription_port_transaction "$config_file" \
                 "$sub_port"; then
                 local -a final_paths
-                mapfile -t final_paths < <(get_nginx_subscription_paths "/etc/nginx/conf.d/sing-box.conf")
+                mapfile -t final_paths < <(get_nginx_subscription_paths "$config_file")
                 [ "${#final_paths[@]}" -gt 0 ] || {
                     red "端口已修改，但无法读取最终订阅路径，请检查 Nginx 配置。"
                     return 2
                 }
-                server_ip=$(get_subscription_host) || return 2
-                [ -n "$server_ip" ] || return 2
-                link=$(build_http_subscription_url "$server_ip" "$sub_port" "${final_paths[0]}" 2>/dev/null || true)
-                green "\n订阅端口更换成功\n新的订阅链接为：${purple}${link}${re}\n"
+                link=$(resolve_installed_subscription_source_url "" "$config_file") || return 2
+                green "\n订阅端口更换成功\n当前订阅链接为：${purple}${link}${re}\n"
             else
                 local port_change_status=$?
                 [ "$port_change_status" -eq 2 ] && \
@@ -11418,8 +11563,8 @@ manage_argo() {
                 yellow "输入不匹配，请重新输入"; manage_argo; return
             fi
             if [ "$ARGO_FIXED_READY" = 1 ] && [ -t 0 ]; then
-                reading "是否同时配置 Cloudflare HTTPS 订阅？[y/N]: " enable_https_subscription
-                if [[ "$enable_https_subscription" =~ ^[Yy]$ ]]; then
+                reading "是否同时配置 Cloudflare HTTPS 订阅？[Y/n]: " enable_https_subscription
+                if [[ -z "$enable_https_subscription" || "$enable_https_subscription" =~ ^[Yy]$ ]]; then
                     configure_cf_https_subscription || return $?
                 fi
             fi
@@ -11429,14 +11574,14 @@ manage_argo() {
             transition_to_quick_argo || {
                 transition_rc=$?
                 if [ "$transition_rc" -eq 2 ]; then
-                    red "临时 Tunnel 切换失败且自动回滚不完整；请按上方恢复快照提示手动处理。"
+                    red "临时 Tunnel 切换未完成，已保留恢复材料；请按上方提示处理。"
                     return 2
                 fi
                 if [ "$transition_rc" -eq 3 ]; then
                     yellow "临时 Tunnel 已成功切换；仅旧快照清理未完成，请按上方路径手动清理。"
                     return 3
                 fi
-                red "临时 Tunnel 切换失败，原服务、凭据、订阅与 HTTPS 状态已恢复。"
+                red "临时 Tunnel 切换未完成，服务与订阅处理结果见上方提示。"
                 return "$transition_rc"
             }
             yellow "已切换临时 Tunnel；固定凭据已清理，HTTP 订阅保留。"
@@ -11587,16 +11732,18 @@ check_nodes() {
         red "节点信息文件不存在，请先安装 sing-box"; return 1
     fi
 
-    local latest_argodomain
-    latest_argodomain=$(get_latest_argo_domain 2>/dev/null || true)
-    if [ -n "$latest_argodomain" ]; then
-        ArgoDomain="$latest_argodomain"
-        change_argo_domain >/dev/null 2>&1 || true
+    local latest_argodomain argo_mode
+    argo_mode=$(detect_argo_tunnel_mode 2>/dev/null || true)
+    if [ "$argo_mode" = quick ]; then
+        latest_argodomain=$(get_latest_argo_domain 2>/dev/null || true)
+        if [ -n "$latest_argodomain" ]; then
+            ArgoDomain="$latest_argodomain"
+            change_argo_domain >/dev/null 2>&1 || true
+        fi
     fi
 
-    server_ip=$(get_subscription_host)
     local base64_url
-    base64_url=$(resolve_installed_subscription_source_url "$server_ip" 2>/dev/null || true)
+    base64_url=$(resolve_installed_subscription_source_url "" 2>/dev/null || true)
 
     clear; echo ""
     green "=== 当前节点信息 ===\n"
@@ -12105,7 +12252,7 @@ _transition_to_quick_argo_locked() {
     local init_system old_mode snapshot_dir preferred_host preferred_port
     local old_argo_domain="${ARGO_DOMAIN:-}" old_argo_auth="${ARGO_AUTH:-}"
     local old_fixed_ready="${ARGO_FIXED_READY:-0}" old_runtime_domain="${ArgoDomain:-}"
-    local rollback_ok=1 https_disable_rc=0 https_disable_committed=0 committed_warning=0
+    local rollback_ok=1 https_disable_rc=0 https_disabled=0
     local activation_status=0 subscription_status=0 subscription_published=0
     local subscription_rollback_file='' subscription_old_generation='' subscription_new_generation=''
 
@@ -12117,7 +12264,38 @@ _transition_to_quick_argo_locked() {
         preferred_host="$CFIP"
         preferred_port="$CFPORT"
     }
-    snapshot_dir=$(create_argo_transition_snapshot "$init_system") || return 1
+
+    # HTTPS removal belongs to the still-active fixed tunnel. Complete it before
+    # capturing the Argo rollback image: a later quick-mode failure must not
+    # restore local HTTPS state whose remote route was already removed.
+    load_subscription_state
+    if [ "${SUB_HTTPS_ENABLED:-0}" = 1 ]; then
+        yellow "切换临时 Tunnel 将先关闭固定 HTTPS 订阅；后续切换失败时 HTTPS 仍保持关闭。"
+        if _disable_cf_https_subscription_locked; then
+            https_disabled=1
+        else
+            https_disable_rc=$?
+            case "$https_disable_rc" in
+                1)
+                    red "HTTPS 订阅未能关闭，未开始切换 Argo 隧道。"
+                    return 1
+                    ;;
+                3)
+                    yellow "HTTPS 订阅已关闭，但恢复材料尚未清理；未开始切换 Argo 隧道。恢复位置：${FRONTEND_RECOVERY_PATH:-请查看订阅事务提示}"
+                    return 2
+                    ;;
+                *)
+                    red "HTTPS 订阅停用状态未决，未开始切换 Argo 隧道。恢复位置：${FRONTEND_RECOVERY_PATH:-请查看订阅事务提示}"
+                    return 2
+                    ;;
+            esac
+        fi
+    fi
+    snapshot_dir=$(create_argo_transition_snapshot "$init_system") || {
+        [ "$https_disabled" -eq 0 ] || \
+            yellow "HTTPS 订阅已关闭；无法创建 Argo 恢复快照，固定隧道与节点尚未切换。"
+        return 1
+    }
 
     use_quick_argo_fallback
     activate_argo_service_mode quick "$init_system" || activation_status=$?
@@ -12126,6 +12304,7 @@ _transition_to_quick_argo_locked() {
         ARGO_AUTH="$old_argo_auth"
         ARGO_FIXED_READY="$old_fixed_ready"
         ArgoDomain="$old_runtime_domain"
+        [ "$https_disabled" -eq 0 ] || yellow "固定 HTTPS 订阅已关闭，未自动重新启用。"
         red "Argo 服务定义或事务锁状态不确定；为避免覆盖外部修改，未执行自动回滚；恢复快照已保留：${snapshot_dir}"
         return 2
     fi
@@ -12137,21 +12316,7 @@ _transition_to_quick_argo_locked() {
             subscription_rollback_file="${ARGO_TRANSITION_SUBSCRIPTION_ROLLBACK_FILE:-}"
             subscription_old_generation="${ARGO_TRANSITION_SUBSCRIPTION_OLD_GENERATION:-}"
             subscription_new_generation="${ARGO_TRANSITION_SUBSCRIPTION_NEW_GENERATION:-}"
-            load_subscription_state
-            if [ "${SUB_HTTPS_ENABLED:-0}" = 1 ]; then
-                if _disable_cf_https_subscription_locked; then
-                    https_disable_rc=0
-                    https_disable_committed=1
-                else
-                    https_disable_rc=$?
-                    if [ "$https_disable_rc" -eq 3 ]; then
-                        https_disable_committed=1
-                        committed_warning=1
-                    fi
-                fi
-            fi
-            if { [ "$https_disable_rc" -eq 0 ] || [ "$https_disable_rc" -eq 3 ]; } && \
-               rm -f "${work_dir}/tunnel.json" "${work_dir}/tunnel.yml" "${work_dir}/argo.env"; then
+            if rm -f "${work_dir}/tunnel.json" "${work_dir}/tunnel.yml" "${work_dir}/argo.env"; then
                 if [ -n "$subscription_rollback_file" ] && \
                    ! rm -f -- "$subscription_rollback_file"; then
                     yellow "Argo 临时 Tunnel 已成功切换，但订阅回滚凭据未能清理：${subscription_rollback_file}"
@@ -12164,7 +12329,6 @@ _transition_to_quick_argo_locked() {
                     yellow "Argo 临时 Tunnel 已成功切换，但旧快照未能清理，请手动删除：${snapshot_dir}"
                     return 3
                 fi
-                [ "$committed_warning" -eq 0 ] || return 3
                 return 0
             fi
         elif [ -n "${ARGO_TRANSITION_SUBSCRIPTION_ROLLBACK_FILE:-}" ]; then
@@ -12189,15 +12353,16 @@ _transition_to_quick_argo_locked() {
             rollback_ok=0
         fi
     fi
-    [ "$https_disable_rc" -ne 2 ] || rollback_ok=0
-    [ "$https_disable_committed" -ne 1 ] || rollback_ok=0
     if [ "$rollback_ok" -eq 1 ]; then
         rm -rf -- "$snapshot_dir" || {
             red "Argo 模式切换失败；运行状态已恢复，但临时快照无法清理：${snapshot_dir}"
             return 2
         }
+        [ "$https_disabled" -eq 0 ] || \
+            yellow "原固定隧道与节点已恢复；HTTPS 订阅保持关闭，可在订阅管理中重新启用。"
         return 1
     fi
+    [ "$https_disabled" -eq 0 ] || yellow "固定 HTTPS 订阅已关闭，未自动重新启用。"
     if [ -n "$subscription_rollback_file" ]; then
         red "Argo 模式切换失败且自动回滚不完整；恢复快照已保留：${snapshot_dir}；订阅回滚凭据已保留：${subscription_rollback_file}"
     else
@@ -12754,12 +12919,55 @@ generate_warp_keypair() {
     jq -r '"PrivateKey: " + .private_key, "PublicKey: " + .public_key' "$stage/key-response.json"
 }
 
+warp_registration_peer_transport() {
+    local response="$1" attempt="${2:-1}" family raw host port='' embedded_port='' colons
+    family=$(warp_underlay_family)
+    [[ "$attempt" =~ ^[1-9][0-9]{0,5}$ ]] || attempt=1
+    raw=$(jq -r --arg field "v${family}" '
+      .config.peers[0].endpoint // {} |
+      [.[$field], .host] | map(select(type=="string" and length>0)) | .[0] // ""
+    ' "$response" 2>/dev/null) || raw=''
+    host="$raw"
+    case "$raw" in
+      \[*\]:*) host="${raw%%]*}"; host="${host#[}"; embedded_port="${raw##*]:}" ;;
+      \[*\]) host="${raw#[}"; host="${host%]}" ;;
+      *)
+        colons="${raw//[^:]/}"
+        if [ "${#colons}" = 1 ]; then host="${raw%:*}"; embedded_port="${raw##*:}"; fi
+        ;;
+    esac
+    # The tunnel's outer family follows the VPS route, independently of the
+    # requested exit family. Never install an IPv6 peer on an IPv4-only VPS.
+    if is_valid_ipv"${family}"_address "$host" && warp_bootstrap_ip_valid "$host"; then
+        :
+    elif [[ "$host" == *.cloudflareclient.com ]] && is_valid_endpoint_hostname "$host"; then
+        :
+    else
+        host=engage.cloudflareclient.com
+        embedded_port=''
+    fi
+    # Use only the ports returned by this registration, in provider order.
+    # Different candidates can try a documented fallback without any scan.
+    port=$(jq -r --argjson index "$((attempt-1))" '
+      (.config.peers[0].endpoint.ports // []) |
+      if type=="array" then
+        reduce .[] as $p ([];
+          if ($p|type)=="number" and $p>=1 and $p<=65535 and $p==($p|floor) and (index($p)==null)
+          then .+[$p] else . end) |
+        if length>0 then .[$index % length] else empty end
+      else empty end
+    ' "$response" 2>/dev/null) || port=''
+    [ -n "$port" ] || port="$embedded_port"
+    validate_port_value "$port" >/dev/null 2>&1 || port=2408
+    printf '%s\t%s\n' "$host" "$port"
+}
+
 generate_unique_warp_identity() {
     local state_dir="${1:-${conf_dir}/warp}"
     local register_dir response_file request_file endpoint_file account_file
     local singbox_bin keypair private_key public_key random_hex install_id fcm_token tos
     local request_rc client_id reserved_bytes r1 r2 r3 extra
-    local v4 v6 peer_key failure_rc commit_rc peer_strategy
+    local v4 v6 peer_key failure_rc commit_rc peer_strategy peer_host peer_port
 
     require_warp_candidate_memory registration || return $?
     command_exists curl || { red "生成独立 WARP 身份需要 curl。"; return 1; }
@@ -12888,6 +13096,9 @@ generate_unique_warp_identity() {
     v6=$(jq -r '.config.interface.addresses.v6' "$response_file")
     peer_key=$(jq -r '.config.peers[0].public_key' "$response_file")
     peer_strategy="ipv$(warp_underlay_family)_only"
+    IFS=$'\t' read -r peer_host peer_port < <(warp_registration_peer_transport "$response_file" "${2:-1}")
+    [ -n "$peer_host" ] || peer_host=engage.cloudflareclient.com
+    validate_port_value "$peer_port" >/dev/null 2>&1 || peer_port=2408
 
     jq -n \
       --arg private "$private_key" \
@@ -12895,6 +13106,8 @@ generate_unique_warp_identity() {
       --arg v6 "$v6" \
       --arg peer "$peer_key" \
       --arg peer_strategy "$peer_strategy" \
+      --arg peer_host "$peer_host" \
+      --argjson peer_port "$peer_port" \
       --argjson reserved "$reserved_bytes" '
       {
         type:"wireguard", tag:"wireguard-out", mtu:1280,
@@ -12905,7 +13118,7 @@ generate_unique_warp_identity() {
         private_key:$private,
         domain_resolver:{server:"local",strategy:$peer_strategy},
         peers:[{
-          address:"engage.cloudflareclient.com", port:2408,
+          address:$peer_host, port:$peer_port,
           public_key:$peer, allowed_ips:["0.0.0.0/0","::/0"],
           persistent_keepalive_interval:25, reserved:$reserved
         }]
@@ -14232,7 +14445,9 @@ _activate_warp_candidate_locked() {
       ! mv -f "$endpoint_tmp" "$endpoint_file" || ! mv -f "$route_tmp" "$route_file" || \
       ! mv -f "$family_tmp" "$family_file" || ! validate_singbox_config || ! restart_singbox_checked || \
       ! singbox_service_is_stably_active || \
-      ! verify_activated_warp "$expected_ip" "$strict_selection" "$family" "$previous_ip"; then
+      ! verify_activated_warp "$expected_ip" "$strict_selection" "$family" "$previous_ip" || \
+      ! printf '%s\n' "$WARP_PROBE_IP" > "$candidate_dir/activated-ip" || \
+      ! chmod 600 "$candidate_dir/activated-ip"; then
         rm -f -- "$endpoint_tmp" "$route_tmp" "$family_tmp"
         if rollback_warp_activation_files "$backup_dir"; then
             WARP_ACTIVATION_ROLLBACK_NEEDED=false
@@ -14273,8 +14488,11 @@ verify_activated_warp() {
     start_warp_active_proxy "$family" || return 1
     if probe_warp_trace "$WARP_PROBE_PROXY"; then
         if [ "$family" = 4 ]; then
+            # Activation creates a new WireGuard session. It may receive a
+            # different address from the temporary probe; a known old address
+            # is the comparison that proves a successful rotation.
             if is_valid_ipv4_address "$WARP_PROBE_IP" && \
-               { [ -z "$expected_ip" ] || [ "$WARP_PROBE_IP" = "$expected_ip" ]; } &&
+               { is_valid_ipv4_address "$previous_ip" || [ -z "$expected_ip" ] || [ "$WARP_PROBE_IP" = "$expected_ip" ]; } &&
                [ "$WARP_PROBE_IP" != "$previous_ip" ]; then rc=0; fi
         elif is_valid_ipv6_address "$WARP_PROBE_IP" && [ "$WARP_PROBE_IP" != "$previous_ip" ]; then
             # Cloudflare public IPv6 can change between connections of one identity.
@@ -14286,7 +14504,7 @@ verify_activated_warp() {
             if [ "$rc" -eq 0 ]; then
                 if [ "$family" = 4 ]; then
                     is_valid_ipv4_address "$WARP_PROBE_IP" && \
-                      { [ -z "$expected_ip" ] || [ "$WARP_PROBE_IP" = "$expected_ip" ]; } &&
+                      { is_valid_ipv4_address "$previous_ip" || [ -z "$expected_ip" ] || [ "$WARP_PROBE_IP" = "$expected_ip" ]; } &&
                       [ "$WARP_PROBE_IP" != "$previous_ip" ] || rc=1
                 else
                     is_valid_ipv6_address "$WARP_PROBE_IP" && [ "$WARP_PROBE_IP" != "$previous_ip" ] || rc=1
@@ -14431,7 +14649,7 @@ auto_select_warp_candidate() {
 _rotate_warp_identity_once() {
     local target_family="${1:-${WARP_ROTATION_FAMILY:-4}}" old_ip
     case "$target_family" in 4|6) ;; *) red "目标地址族只能为 4 或 6。"; return 1 ;; esac
-    local old_ipv4='' old_ipv6='' candidate_dir candidate_endpoint new_ip activate_rc generate_rc attempt
+    local candidate_dir candidate_endpoint new_ip activate_rc generate_rc attempt
     local selected_family=4 proxy_started probe_ok
     local failed_candidates=0 same_ip_candidates=0
     local WARP_MAX_CANDIDATES=5 baseline_generation
@@ -14439,17 +14657,10 @@ _rotate_warp_identity_once() {
     warp_endpoint_is_valid "$(extract_warp_endpoint "${conf_dir}/endpoints.json" 2>/dev/null || true)" || {
         red "内置 WARP 尚未初始化，请先设置一条 WARP 分流规则。"; return 1
     }
-    if probe_active_warp 4 && [[ "$WARP_PROBE_IP" != *:* ]]; then
-        old_ipv4="$WARP_PROBE_IP"
-    fi
-    if probe_active_warp 6 && [[ "$WARP_PROBE_IP" == *:* ]]; then
-        old_ipv6="$WARP_PROBE_IP"
-    fi
-    if [ -z "$old_ipv4" ] && [ -z "$old_ipv6" ]; then
-        red "无法取得当前 WARP 出口 IP，已停止更换。"
-        return 1
-    fi
-    if [ "$target_family" = 4 ]; then old_ip="$old_ipv4"; else old_ip="$old_ipv6"; fi
+    # The other address family cannot prove a change to the requested one.
+    # In particular, do not wait for unavailable IPv6 on an IPv4-only VPS.
+    old_ip=''
+    if probe_active_warp "$target_family"; then old_ip="$WARP_PROBE_IP"; fi
     if [ -z "$old_ip" ]; then
         red "尚无法读取当前 IPv${target_family} 出口，不能确认是否换成新 IP；本轮不注册候选。"
         return 4
@@ -14478,7 +14689,7 @@ _rotate_warp_identity_once() {
         chmod 700 "$candidate_dir"
         WARP_PENDING_CANDIDATE="$candidate_dir"
         WARP_PENDING_PHASE=registering
-        if generate_unique_warp_identity "$candidate_dir"; then generate_rc=0; else generate_rc=$?; fi
+        if generate_unique_warp_identity "$candidate_dir" "$attempt"; then generate_rc=0; else generate_rc=$?; fi
         if [ "$generate_rc" -ne 0 ]; then
             if [ "$generate_rc" -eq 7 ]; then
                 remove_warp_candidate_dir "$candidate_dir" || return 2
@@ -14581,6 +14792,11 @@ _rotate_warp_identity_once() {
             return "$activate_rc"
         fi
         if [ "$activate_rc" -eq 0 ] || [ "$activate_rc" -eq 3 ]; then
+            # activate_warp_candidate runs in a subshell; use its verified
+            # live result, not the address observed by the temporary core.
+            if [ -s "$candidate_dir/activated-ip" ]; then
+                IFS= read -r new_ip < "$candidate_dir/activated-ip" || true
+            fi
             if ! remove_warp_candidate_dir "$candidate_dir"; then
                 yellow "新 WARP 身份已提交，但候选本地副本清理失败。"
                 red "候选凭据保留在: ${candidate_dir}"
@@ -14630,33 +14846,42 @@ warp_rotation_wait() {
 
 rotate_warp_identity_until_new() {
     local target_family="${1:-${WARP_ROTATION_FAMILY:-4}}" WARP_ROTATION_DEADLINE=''
-    local max_batches="${WARP_ROTATION_MAX_BATCHES:-0}" max_seconds="${WARP_ROTATION_MAX_SECONDS:-0}"
+    local max_batches="${WARP_ROTATION_MAX_BATCHES:-1}" max_seconds="${WARP_ROTATION_MAX_SECONDS:-180}"
     local started_at now batch=0 rotate_rc wait_seconds backoff=30
     local WARP_REGISTRATION_RETRY_AFTER=300
     local WARP_ROTATION_TRACK_ORIGINAL=1 WARP_ROTATION_ORIGINAL_IP='' WARP_ROTATION_ORIGINAL_GENERATION=''
     case "$target_family" in 4|6) ;; *) red "目标地址族只能为 4 或 6。"; return 1 ;; esac
-    [[ "$max_batches" =~ ^[0-9]{1,6}$ ]] || max_batches=0
-    [[ "$max_seconds" =~ ^[0-9]{1,8}$ ]] || max_seconds=0
+    [[ "$max_batches" =~ ^[0-9]{1,6}$ ]] || max_batches=1
+    [[ "$max_seconds" =~ ^[0-9]{1,8}$ ]] || max_seconds=180
     max_batches=$((10#$max_batches)); max_seconds=$((10#$max_seconds))
     started_at=$(warp_rotation_now) || return 1
     [ "$max_seconds" -eq 0 ] || WARP_ROTATION_DEADLINE=$((started_at + max_seconds))
-    yellow "持续寻找不同的 WARP IPv${target_family} 出口；按 Ctrl-C 取消。更换身份不保证 Cloudflare 分配新 IP。"
+    yellow "尝试更换 WARP IPv${target_family} 出口；按 Ctrl-C 取消。只有正式出口改变才会保存。"
     while true; do
         now=$(warp_rotation_now) || return 1
         if [ "$max_seconds" -gt 0 ] && [ "$now" -ge "$WARP_ROTATION_DEADLINE" ]; then
-            red "达到用户设置的 ${max_seconds} 秒时间上限，未获得不同出口。"; return 6
+            yellow "已到 ${max_seconds} 秒尝试预算，停止新增候选；原身份保留。"; return 6
         fi
         if [ "$max_batches" -gt 0 ] && [ "$batch" -ge "$max_batches" ]; then
-            red "达到用户设置的 ${max_batches} 批上限，未获得不同出口。"; return 6
+            yellow "已完成 ${max_batches} 批尝试，未获得不同出口；原身份保留。"; return 6
         fi
         batch=$((batch+1))
         yellow "WARP IPv${target_family} 更换批次 ${batch}（每批最多 5 个候选）..."
         if rotate_warp_identity_once "$target_family"; then return 0; else rotate_rc=$?; fi
         case "$rotate_rc" in
-            1|4|6) wait_seconds=$backoff ;;
-            7) wait_seconds=${WARP_REGISTRATION_RETRY_AFTER:-300}; [ "$wait_seconds" -ge "$backoff" ] || wait_seconds=$backoff ;;
+            6) wait_seconds=$backoff ;;
+            7)
+                yellow "Cloudflare 注册限流；至少等待 ${WARP_REGISTRATION_RETRY_AFTER:-300} 秒后再试，原身份保留。"
+                return 7 ;;
             *) return "$rotate_rc" ;;
         esac
+        # Do not sleep after the final batch, or overshoot a remaining budget
+        # just to discover that another batch is no longer allowed.
+        [ "$max_batches" -eq 0 ] || [ "$batch" -lt "$max_batches" ] || return 6
+        now=$(warp_rotation_now) || return 1
+        if [ "$max_seconds" -gt 0 ] && [ "$((now + wait_seconds))" -ge "$WARP_ROTATION_DEADLINE" ]; then
+            return 6
+        fi
         yellow "本轮尚未获得不同的 IPv${target_family}；保留当前身份，${wait_seconds} 秒后重试（Ctrl-C 取消）。"
         if warp_rotation_wait "$wait_seconds"; then :; else return $?; fi
         [ "$backoff" -ge 300 ] || backoff=$((backoff*2))
@@ -14667,7 +14892,7 @@ rotate_warp_identity_until_new() {
 _auto_select_warp_candidate() {
     local target_family="${2:-${WARP_ROTATION_FAMILY:-4}}" old_ip
     case "$target_family" in 4|6) ;; *) red "目标地址族只能为 4 或 6。"; return 1 ;; esac
-    local selection="${1:-1234}" active_ipv4='' active_ipv6='' candidate_dir candidate_endpoint
+    local selection="${1:-1234}" candidate_dir candidate_endpoint
     local attempt candidate_ip activate_rc generate_rc selected_family=4
     local proxy_started probe_ok
     local WARP_MAX_CANDIDATES=5 baseline_generation
@@ -14676,17 +14901,15 @@ _auto_select_warp_candidate() {
     warp_endpoint_is_valid "$(extract_warp_endpoint "${conf_dir}/endpoints.json" 2>/dev/null || true)" || {
         red "内置 WARP 尚未初始化，请先设置一条 WARP 分流规则。"; return 1
     }
-    if probe_active_warp 4 && [[ "$WARP_PROBE_IP" != *:* ]]; then
-        active_ipv4="$WARP_PROBE_IP"
-    fi
-    if probe_active_warp 6 && [[ "$WARP_PROBE_IP" == *:* ]]; then
-        active_ipv6="$WARP_PROBE_IP"
-    fi
-    if [ -z "$active_ipv4" ] && [ -z "$active_ipv6" ]; then
+    old_ip=''
+    if probe_active_warp "$target_family"; then
+        old_ip="$WARP_PROBE_IP"
+    elif ! probe_active_warp "$((10-target_family))"; then
+        # Preserve recovery of an unavailable target family when the existing
+        # identity still works on the other family; normally only one is probed.
         red "无法取得当前 WARP 出口 IP，已停止优选。"
         return 1
     fi
-    if [ "$target_family" = 4 ]; then old_ip="$active_ipv4"; else old_ip="$active_ipv6"; fi
     for ((attempt=1; attempt<=WARP_MAX_CANDIDATES; attempt++)); do
         yellow "正在测试候选 ${attempt}/${WARP_MAX_CANDIDATES}..."
         require_warp_candidate_memory registration || return $?
@@ -14694,7 +14917,7 @@ _auto_select_warp_candidate() {
         chmod 700 "$candidate_dir"
         WARP_PENDING_CANDIDATE="$candidate_dir"
         WARP_PENDING_PHASE=registering
-        if generate_unique_warp_identity "$candidate_dir"; then generate_rc=0; else generate_rc=$?; fi
+        if generate_unique_warp_identity "$candidate_dir" "$attempt"; then generate_rc=0; else generate_rc=$?; fi
         if [ "$generate_rc" -eq 7 ]; then
             remove_warp_candidate_dir "$candidate_dir" || return 2
             yellow "注册服务限流，至少等待 ${WARP_REGISTRATION_RETRY_AFTER:-300} 秒后再运行优选。"
@@ -14779,6 +15002,9 @@ _auto_select_warp_candidate() {
                     return "$activate_rc"
                 fi
                 if [ "$activate_rc" -eq 0 ] || [ "$activate_rc" -eq 3 ]; then
+                    if [ -s "$candidate_dir/activated-ip" ]; then
+                        IFS= read -r candidate_ip < "$candidate_dir/activated-ip" || true
+                    fi
                     if ! remove_warp_candidate_dir "$candidate_dir"; then
                         yellow "新 WARP 身份已提交，但候选本地副本清理失败。"
                         red "候选凭据保留在: ${candidate_dir}"
@@ -14919,6 +15145,32 @@ warp_rule_sets_json() {
 EOF
 }
 
+# Build the selected built-in definitions from references in every config file.
+# Only exact, unused built-in definitions are removed; customized definitions,
+# nested rules, DNS references and definitions in other files are preserved.
+render_required_warp_rule_sets() {
+    local source_file="$1" output_file="$2" context_dir="$3" route_name="$4" file builtins
+    local -a configs=("$source_file")
+    builtins=$(warp_rule_sets_json) || return 1
+    for file in "$context_dir"/*.json; do
+        [ -e "$file" ] || continue
+        [ "$(basename "$file")" != "$route_name" ] && [ "$file" != "$source_file" ] || continue
+        configs+=("$file")
+    done
+    jq -s --argjson builtins "$builtins" '
+      ([ .[] | .. | objects | .rule_set? |
+        if type=="string" then . elif type=="array" then .[] | select(type=="string") else empty end
+      ] | unique) as $used |
+      ([.[1:][] | .route.rule_set[]? | .tag]) as $external |
+      .[0] |
+      (.route.rule_set // [] | map(select(. as $definition |
+        ($builtins | index($definition)) == null or ($used | index($definition.tag)) != null))) as $current |
+      ([$current[].tag] + $external) as $declared |
+      .route.rule_set = ($current + [$builtins[] | .tag as $tag |
+        select(($used | index($tag)) != null and ($declared | index($tag)) == null)])
+    ' "${configs[@]}" > "$output_file"
+}
+
 restore_warp_file_backups() {
     local backup_dir="$1"
     shift
@@ -14943,7 +15195,7 @@ ensure_warp_prerequisites() {
     local current_route_file="${conf_dir}/route.json"
     local current_outbound_file="${conf_dir}/outbounds.json"
     local endpoint_tmp='' route_tmp='' outbound_tmp='' backup_dir=''
-    local warp_endpoint required_rule_sets target_file target_name
+    local warp_endpoint target_file target_name
     local separate_cache=false cache_config
     local -a target_files=()
     local restore_on_exit=false rc=0 prereq_stopped=false
@@ -14990,9 +15242,7 @@ ensure_warp_prerequisites() {
     done
 
     warp_endpoint=$(warp_endpoint_json) || return 1
-    required_rule_sets=$(warp_rule_sets_json) || return 1
     jq -e . >/dev/null 2>&1 <<< "$warp_endpoint" || return 1
-    jq -e . >/dev/null 2>&1 <<< "$required_rule_sets" || return 1
 
     endpoint_tmp=$(mktemp "${conf_dir}/.tmp.endpoints.XXXXXX") || return 1
     route_tmp=$(mktemp "${conf_dir}/.tmp.route.XXXXXX") || { rm -f "$endpoint_tmp"; return 1; }
@@ -15033,21 +15283,18 @@ ensure_warp_prerequisites() {
     }
 
     if [ -s "$current_route_file" ] && jq empty "$current_route_file" >/dev/null 2>&1; then
-        jq --argjson required "$required_rule_sets" --arg cache_path "${work_dir}/cache.db" --argjson separate_cache "$separate_cache" '
+        jq --arg cache_path "${work_dir}/cache.db" --argjson separate_cache "$separate_cache" '
           (if $separate_cache then . else
             .experimental.cache_file = ({enabled: true, path: $cache_path} + (.experimental.cache_file // {}))
           end) |
           .route = (if (.route | type) == "object" then .route else {} end) |
-          (.route.rule_set // []) as $current |
-          .route.rule_set = ($current + [
-            $required[] | select(.tag as $tag | ($current | map(.tag) | index($tag) | not))
-          ]) |
+          .route.rule_set = (.route.rule_set // []) |
           .route.rules = (if (.route.rules | type) == "array" then .route.rules else [] end) |
           .route.final = (if (.route.final | type) == "string" and (.route.final | length) > 0 then .route.final else "direct" end)
         ' "$current_route_file" > "$route_tmp"
     else
-        jq -n --argjson required "$required_rule_sets" --arg cache_path "${work_dir}/cache.db" --argjson separate_cache "$separate_cache" \
-           '{route: {rule_set: $required, rules: [], final: "direct"}} |
+        jq -n --arg cache_path "${work_dir}/cache.db" --argjson separate_cache "$separate_cache" \
+           '{route: {rule_set: [], rules: [], final: "direct"}} |
             if $separate_cache then . else
               .experimental.cache_file = {enabled: true, path: $cache_path}
             end' > "$route_tmp"
@@ -15060,6 +15307,13 @@ ensure_warp_prerequisites() {
         rm -rf -- "$backup_dir"
         return 1
     }
+
+    if ! render_required_warp_rule_sets "$route_tmp" "$backup_dir/required-route.json" \
+         "$conf_dir" "$(basename "$current_route_file")" || \
+       ! mv -f -- "$backup_dir/required-route.json" "$route_tmp"; then
+        rm -rf -- "$backup_dir"
+        return 1
+    fi
 
     if [ -s "$current_outbound_file" ] && jq empty "$current_outbound_file" >/dev/null 2>&1; then
         jq '
@@ -15937,10 +16191,12 @@ normalize_proxy_transaction_route() {
     [ -n "${PROXY_TX_WARP_FAMILY:-}" ] || return 0
     next_file=$(mktemp "${source_file}.family.XXXXXX") || return 1
     if ! render_warp_route_family "$source_file" "$next_file" "$PROXY_TX_WARP_FAMILY" ||
-       ! mv -f -- "$next_file" "$source_file"; then
+       ! render_required_warp_rule_sets "$next_file" "$source_file" "$(dirname "$source_file")" \
+         "$(basename "${PROXY_TX_CURRENT_ROUTE_FILE:-${route_file:-route.json}}")"; then
         rm -f -- "$next_file"
         return 1
     fi
+    rm -f -- "$next_file"
 }
 
 _apply_proxy_config_transaction_locked() {
@@ -16269,11 +16525,17 @@ dispatch_warp_rotation_menu_action() {
       6)
         yellow "没有取得不同的指定地址族出口；已停止自动注册，现有身份和路由保留。"
         ;;
+      7)
+        yellow "Cloudflare 暂时限制注册；本次已停止，当前节点继续使用原 WARP 身份。"
+        ;;
       8)
         red "配套组件下载或校验未完成，未申请新身份；网络恢复后重试，已有身份保留。"
         ;;
       9)
         yellow "其他操作已修改 WARP 配置，本轮已停止，未覆盖较新的配置。"
+        ;;
+      10)
+        yellow "当前可用内存不足，已停止更换并保留原身份；释放内存后再试。"
         ;;
       130|143)
         yellow "已取消 WARP 更换；候选已按状态清理或保留恢复材料。"
@@ -18142,11 +18404,11 @@ cfy_executable_path() {
 }
 
 cfy_download_url() {
-    printf '%s\n' "${SB_CFY_DOWNLOAD_URL:-https://raw.githubusercontent.com/Pretic/Pre-cfy/d5de17de735f3f1a73d00cb07a53b85dce547825/cfy.sh}"
+    printf '%s\n' "${SB_CFY_DOWNLOAD_URL:-https://raw.githubusercontent.com/Pretic/Pre-cfy/bd839a59a74d899982957e689ee4d349ec723343/cfy.sh}"
 }
 
 cfy_expected_download_sha256() {
-    printf '%s\n' "${SB_CFY_DOWNLOAD_SHA256:-90b910e1f99018437067aa294ffa633610314a1d9127b884e639dd81b6949aeb}"
+    printf '%s\n' "${SB_CFY_DOWNLOAD_SHA256:-1d37ef484137a8005d2fcdafd4f4f883af8bb43fd10cd5ee45c4522276b5f6a0}"
 }
 
 validate_cfy_target_path() {

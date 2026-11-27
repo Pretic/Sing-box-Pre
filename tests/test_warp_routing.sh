@@ -168,18 +168,17 @@ jq -e '.endpoints | any(
     fail 'wireguard-out endpoint did not use persisted unique state with reserved bytes and keepalive'
 jq -e '.endpoints | any(.tag == "custom-endpoint")' "$conf_dir/endpoints.json" >/dev/null || \
     fail 'custom endpoint was not preserved'
-jq -e '.route.rule_set | any(.tag == "streaming")' "$route_file" >/dev/null || \
-    fail 'streaming rule set was not added'
+jq -e '[.route.rule_set[].tag] == ["custom"]' "$route_file" >/dev/null || \
+    fail 'WARP initialization added unused remote rule sets'
 streaming_url='https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/category-entertainment.srs'
-jq -e --arg url "$streaming_url" \
-    '.route.rule_set | any(.tag == "streaming" and .url == $url)' \
-    "$route_file" >/dev/null || \
+warp_rule_sets_json | jq -e --arg url "$streaming_url" \
+    'any(.tag == "streaming" and .url == $url)' >/dev/null || \
     fail 'streaming rule set does not use the verified full entertainment source'
 if grep -Fq 'geo-lite/geosite/proxymedia.srs' "$script"; then
     fail 'incomplete proxymedia streaming source is still present'
 fi
-[[ "$(grep -Fc "$streaming_url" "$script")" -eq 2 ]] || \
-    fail 'initial and repair streaming rule declarations are not synchronized'
+[[ "$(grep -Fc "$streaming_url" "$script")" -eq 1 ]] || \
+    fail 'initial install must not duplicate the optional remote rule catalog'
 jq -e '.route.rule_set | any(.tag == "custom")' "$route_file" >/dev/null || \
     fail 'custom rule set was not preserved'
 jq -e '.route.rules | any(.domain_suffix == ["example.com"])' "$route_file" >/dev/null || \
@@ -204,6 +203,8 @@ jq -e '.endpoints | any(
     fail 'legacy shared WARP identity was not migrated to persisted unique state'
 
 add_service_route google wireguard-out
+jq -e '[.route.rule_set[].tag] == ["custom","google"]' "$route_file" >/dev/null || \
+    fail 'selected service did not add exactly its missing definition'
 [[ "$(jq '[.route.rules[] | select(.action=="route" and (.rule_set? | index("google")))] | length' "$route_file")" -eq 1 ]] || \
     fail 'default WARP service route should have one rule covering both address families'
 jq -e '.route.rules | any(
@@ -228,6 +229,8 @@ add_service_route google wireguard-out true
     fail 'adding a service twice created duplicate rules'
 
 delete_service_route google
+jq -e '[.route.rule_set[].tag] == ["custom"]' "$route_file" >/dev/null || \
+    fail 'service deletion retained an unused built-in remote rule set'
 [[ "$(jq '[.route.rules[] | select(.action=="route" and (.rule_set? | index("google")))] | length' "$route_file")" -eq 0 ]] || \
     fail 'service rules were not deleted'
 jq -e '.route.rules | any(.domain_suffix == ["example.com"])' "$route_file" >/dev/null || \
@@ -240,6 +243,8 @@ jq -e '.route.rules | any((.rule_set? | index("youtube")) and .outbound == "wire
     fail 'explicit full-route service did not select wireguard-out'
 
 set_global_route custom-proxy
+jq -e '[.route.rule_set[].tag] == ["custom"]' "$route_file" >/dev/null || \
+    fail 'global routing retained unused built-in rule sets or removed a custom definition'
 [[ "$(jq -r '.route.final' "$route_file")" == custom-proxy ]] || \
     fail 'global route final was not set explicitly'
 [[ "$(jq '.route.rules | length' "$route_file")" -eq 0 ]] || \
@@ -265,9 +270,35 @@ jq -e '.route.rules | all((.rule_set? | index("netflix")) | not)' "$route_file" 
 
 reset_fixture
 ensure_warp_prerequisites
+jq -e '.route.rule_set == []' "$route_file" >/dev/null || fail 'new WARP prerequisites loaded every remote list'
+add_service_route openai wireguard-out
+jq -e '[.route.rule_set[].tag] == ["openai"]' "$route_file" >/dev/null || fail 'OpenAI alone pulled in unrelated services'
+jq '.route.rule_set[0].url="https://custom.example/openai.srs"' "$route_file" > "$tmp_root/custom-route"
+mv "$tmp_root/custom-route" "$route_file"
+add_service_route openai wireguard-out
+jq -e '.route.rule_set | length==1 and .[0].url=="https://custom.example/openai.srs"' "$route_file" >/dev/null || \
+    fail 'adding a service overwrote its customized existing definition'
 jq -e --arg path "$work_dir/cache.db" \
     '.experimental.cache_file.enabled == true and .experimental.cache_file.path == $path and .route.final == "direct"' \
     "$route_file" >/dev/null || fail 'new route configuration must enable persistent rule caching'
+
+# Old full catalogs are trimmed only when their exact definitions are unused
+# throughout the config directory. DNS and nested logical references count.
+reset_fixture
+ensure_warp_prerequisites
+jq --argjson catalog "$(warp_rule_sets_json)" '
+  .route.rule_set=$catalog |
+  .route.rule_set |= map(if .tag=="openai" then .url="https://custom.example/openai.srs" else . end) |
+  .route.rules=[{type:"logical",mode:"or",rules:[{rule_set:["google"]}],action:"route",outbound:"wireguard-out"}]
+' "$route_file" > "$tmp_root/full-route"
+mv "$tmp_root/full-route" "$route_file"
+printf '{"dns":{"rules":[{"rule_set":"claude","server":"local"}]}}\n' > "$conf_dir/extra.json"
+ensure_warp_prerequisites
+jq -e '[.route.rule_set[].tag] | sort == ["claude","google","openai"]' "$route_file" >/dev/null || \
+    fail 'catalog cleanup lost cross-file/nested references or kept unused built-ins'
+printf '{"route":{"rule_set":[{"tag":"youtube","type":"inline","rules":[{"domain_suffix":["youtube.example"]}]}]}}\n' > "$conf_dir/external-set.json"
+add_service_route youtube wireguard-out
+jq -e 'all(.route.rule_set[]; .tag!="youtube")' "$route_file" >/dev/null || fail 'duplicated a rule-set defined in another config file'
 
 reset_fixture
 write_custom_fixture

@@ -56,6 +56,20 @@ if verify_activated_warp '198.51.100.20' '' 4; then
     fail 'IPv4 activation accepted a different address'
 fi
 
+# A rotation has a verified original address. A different live IPv4 proves
+# success even when it differs from the temporary candidate's observation.
+verify_activated_warp '198.51.100.20' '' 4 '198.51.100.10' || \
+    fail 'new live IPv4 was rejected because it differed from the temporary probe'
+ACTUAL_IP='198.51.100.10'
+if verify_activated_warp '198.51.100.20' '' 4 '198.51.100.10'; then
+    fail 'rotation accepted the original IPv4'
+fi
+ACTUAL_IP='2001:db8::2'
+if verify_activated_warp '198.51.100.20' '' 4 '198.51.100.10'; then
+    fail 'IPv4 rotation accepted an IPv6 exit'
+fi
+ACTUAL_IP='198.51.100.21'
+
 run_selected_unlock_checks() {
     [[ "$READY" == true ]] || fail 'activation checks ran on a newly started, unready proxy'
 }
@@ -72,5 +86,11 @@ run_selected_unlock_checks() { WARP_PROBE_IP='198.51.100.21'; return 0; }
 if verify_activated_warp '198.51.100.20' 1234 4; then
     fail 'platform recovery invalidated the expected IPv4 check'
 fi
+verify_activated_warp '198.51.100.20' 1234 4 '198.51.100.10' || \
+    fail 'platform recovery rejected a different new live IPv4'
+run_selected_unlock_checks() { WARP_PROBE_IP='198.51.100.10'; return 0; }
+if verify_activated_warp '198.51.100.20' 1234 4 '198.51.100.10'; then
+    fail 'platform recovery returned to the original IPv4'
+fi
 
-echo 'WARP IPv6 activation verification tests passed.'
+echo 'WARP activation verifies the live target family and original IP, including platform reconnects.'

@@ -41,9 +41,11 @@ actual="$(command cat "$transition_log")"
 
 : > "$transition_log"
 transition_status=1
-if manage_argo >/dev/null 2>&1; then
+if menu_output="$(manage_argo 2>&1)"; then
     fail 'fixed-to-quick transition hid a transactional failure'
 fi
+[[ "$menu_output" != *'HTTPS 状态已恢复'* ]] || \
+    fail 'failed quick transition falsely claimed a removed HTTPS route was restored'
 [[ "$(command cat "$transition_log")" == transactional-switch ]] || \
     fail 'failed transition executed non-transactional fallback steps'
 
@@ -55,8 +57,8 @@ menu_status=$?
 set -e
 [[ "$menu_status" -eq 2 ]] || \
     fail "manage_argo converted incomplete rollback rc=2 into rc=${menu_status}"
-[[ "$menu_output" == *'自动回滚不完整'* ]] || \
-    fail 'manage_argo did not distinguish incomplete rollback from full rollback'
+[[ "$menu_output" == *'切换未完成'*'保留恢复材料'* ]] || \
+    fail 'manage_argo did not distinguish retained recovery evidence from full rollback'
 [[ "$(command cat "$transition_log")" == transactional-switch ]] || \
     fail 'rc=2 transition executed non-transactional fallback steps'
 

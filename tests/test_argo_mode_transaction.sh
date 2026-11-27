@@ -85,8 +85,15 @@ load_subscription_state() { SUB_HTTPS_ENABLED="$subscription_https_enabled"; }
 disable_status=0
 FRONTEND_RECOVERY_PATH=''
 _disable_cf_https_subscription_locked() {
+    # The production remover validates the saved fixed-tunnel mode before it
+    # changes the route. Calling it after switching to quick mode must fail.
+    [ "$(detect_argo_tunnel_mode)" != quick ] || return 2
     printf '%s\n' disable-https >> "$transition_log"
-    if [ "$disable_status" -eq 3 ]; then
+    if [ "$disable_status" -eq 0 ] || [ "$disable_status" -eq 3 ]; then
+        subscription_https_enabled=0
+        SUB_HTTPS_ENABLED=0
+    fi
+    if [ "$disable_status" -eq 2 ] || [ "$disable_status" -eq 3 ]; then
         FRONTEND_RECOVERY_PATH="${work_dir}/.mock-frontend-recovery"
         mkdir -p "$FRONTEND_RECOVERY_PATH"
     fi
@@ -170,9 +177,16 @@ restore_argo_transition_subscription() {
 red() { printf '%s\n' "$*" >&2; }
 yellow() { printf '%s\n' "$*" >&2; }
 CLEANUP_FAIL=0
+CREDENTIAL_CLEANUP_FAIL=0
 rm() {
     if [[ "$CLEANUP_FAIL" -eq 1 && "${1:-}" == -rf && "${2:-}" == -- && \
           "${3:-}" == "${work_dir}"/.argo-transition.* ]]; then
+        return 1
+    fi
+    if [[ "$CREDENTIAL_CLEANUP_FAIL" -eq 1 && "${1:-}" == -f && \
+          "${2:-}" == "${work_dir}/tunnel.json" && \
+          "${3:-}" == "${work_dir}/tunnel.yml" && \
+          "${4:-}" == "${work_dir}/argo.env" ]]; then
         return 1
     fi
     command rm "$@"
@@ -245,6 +259,43 @@ for function_name in _transition_to_quick_argo_locked _transition_to_fixed_argo_
     source <(printf '%s\n' "$function_source")
 done
 PROXY_LOCK_STATUS=0
+: > "$transition_log"
+
+# Exercise the actual HTTPS remover's mode guard. Stop at state preparation so
+# this regression check needs neither a service manager nor a Cloudflare API.
+if ! (
+    source <(extract_function _disable_cf_https_subscription_locked)
+    NGINX_SUBSCRIPTION_CONF="${work_dir}/nginx.fixture"
+    subscription_state_file="${work_dir}/subscription.fixture"
+    guard_reached="${work_dir}/https-removal-prepared"
+    load_subscription_state() {
+        SUB_HTTPS_ENABLED=1
+        SUB_TUNNEL_MODE=remote
+        SUB_HTTPS_DOMAIN=fixed.example.com
+        SUB_HTTP_PATH=/11111111111111111111111111111111
+        SUB_HTTPS_PATH=/sub/11111111111111111111111111111111
+    }
+    validate_managed_subscription_runtime() { return 0; }
+    get_nginx_subscription_port() { printf '24000\n'; }
+    is_valid_http_subscription_path() { return 0; }
+    nginx_service_is_active() { return 0; }
+    subscription_frontend_snapshot_file_digest() { printf 'fixture-digest\n'; }
+    backup_subscription_frontend_snapshot() { mktemp -d "${work_dir}/.guard-snapshot.XXXXXX"; }
+    verify_subscription_frontend_snapshot_baseline() { return 0; }
+    cleanup_subscription_frontend_snapshot() { command rm -rf -- "$1"; }
+    reading() { printf -v "$2" '%s' 1; }
+    green() { :; }
+    prepare_subscription_frontend_state_transaction() { : > "$guard_reached"; return 1; }
+    guard_status=0
+    transition_to_quick_argo >/dev/null 2>&1 || guard_status=$?
+    [[ "$guard_status" -eq 1 && -f "$guard_reached" ]] || \
+        fail 'real HTTPS removal did not pass its fixed-mode guard before the quick transition'
+    [[ "$(detect_argo_tunnel_mode)" == remote ]] || \
+        fail 'quick mode started before actual HTTPS removal completed'
+    command rm -f -- "$guard_reached"
+); then
+    fail 'HTTPS remover and Argo transition disagree about the active tunnel mode'
+fi
 : > "$transition_log"
 
 reset_fixed_writer_fixture() {
@@ -408,9 +459,10 @@ fi
 if grep -Fq rollback-publish "$transition_log"; then
     fail 'Argo outer rollback republished subscription state it does not own'
 fi
-if grep -Fq disable-https "$transition_log"; then
-    fail 'quick transition disabled HTTPS after its locked subscription publisher failed'
-fi
+grep -Fqx disable-https "$transition_log" || \
+    fail 'quick transition did not disable HTTPS while the fixed tunnel was active'
+[[ "$subscription_https_enabled" -eq 0 ]] || \
+    fail 'quick publisher failure resurrected HTTPS after its remote route was removed'
 concurrent_base_on_publish_failure=0
 : > "$transition_log"
 
@@ -430,9 +482,26 @@ shopt -s nullglob
 snapshots=("${work_dir}"/.argo-transition.*)
 [[ "${#snapshots[@]}" -eq 0 ]] || fail 'complete rollback retained a transition snapshot'
 
-# An incomplete HTTPS-disable rollback is already an externally inconsistent
-# state. The surrounding mode transaction must preserve rc=2 and its own
-# recovery snapshot instead of downgrading the result to a recoverable rc=1.
+# HTTPS removal must complete before touching Argo. A recoverable removal
+# failure preserves the fixed service, credentials and base publication.
+: > "$transition_log"
+subscription_https_enabled=1
+disable_status=1
+if transition_to_quick_argo >/dev/null 2>&1; then
+    fail 'quick transition continued after HTTPS removal failed'
+else
+    [[ "$?" -eq 1 ]] || fail 'recoverable HTTPS removal failure did not return rc=1'
+fi
+[[ "$(command cat "$service_file")" == "$before_service" && \
+   "$(command cat "$client_dir")" == "$before_client" && \
+   "$(command cat "${work_dir}/argo.env")" == "$before_env" ]] || \
+    fail 'failed HTTPS removal changed the fixed service, source or credentials'
+if grep -Eq '^(systemctl |restart$|quick-domain$|publish-domain$)' "$transition_log"; then
+    fail 'failed HTTPS removal reached Argo activation or node publication'
+fi
+
+# Unresolved HTTPS removal keeps its own recovery evidence. No Argo snapshot
+# or new quick domain is needed because the mode switch has not started.
 : > "$transition_log"
 publish_status=0
 disable_status=2
@@ -445,24 +514,24 @@ disable_output="$(command cat "$disable_log")"
 [[ "$disable_transition_status" -eq 2 ]] || \
     fail "HTTPS disable rc=2 was converted into ${disable_transition_status}"
 snapshots=("${work_dir}"/.argo-transition.*)
-[[ "${#snapshots[@]}" -eq 1 ]] || \
-    fail 'HTTPS disable rc=2 did not retain the surrounding transition snapshot'
-[[ "$disable_output" == *'自动回滚不完整'*"${snapshots[0]}"* ]] || \
-    fail 'HTTPS disable rc=2 did not report the surrounding recovery snapshot'
+[[ "${#snapshots[@]}" -eq 0 ]] || \
+    fail 'HTTPS disable rc=2 created an unrelated Argo transition snapshot'
+[[ -d "$FRONTEND_RECOVERY_PATH" && "$disable_output" == *'未开始切换'* ]] || \
+    fail 'HTTPS disable rc=2 lost recovery evidence or misstated the active mode'
 [[ "$(command cat "$service_file")" == "$before_service" ]] || \
-    fail 'HTTPS disable rc=2 did not restore the fixed service definition'
-[[ "$CAS_ROLLBACK_FILE_ARG" == "${work_dir}/.mock-argo-subscription-rollback" && \
-   "$CAS_ROLLBACK_OLD_GENERATION_ARG" == mock-old-generation && \
-   "$CAS_ROLLBACK_NEW_GENERATION_ARG" == mock-new-generation ]] || \
-    fail 'quick transition did not pass its tracked old/new generations to CAS rollback'
-rm -rf -- "${snapshots[0]}"
+    fail 'HTTPS disable rc=2 changed the fixed service definition'
+if grep -Eq '^(systemctl |restart$|quick-domain$|publish-domain$)' "$transition_log"; then
+    fail 'unresolved HTTPS removal reached Argo activation or publication'
+fi
+command rm -rf -- "$FRONTEND_RECOVERY_PATH"
+FRONTEND_RECOVERY_PATH=''
 disable_status=0
 
 # If a concurrent base generation defeats the quick-transition CAS rollback,
 # both recovery locations must be reported and neither may be discarded.
 : > "$transition_log"
 CAS_ROLLBACK_STATUS=2
-disable_status=1
+CREDENTIAL_CLEANUP_FAIL=1
 cas_conflict_log="${tmp_dir}/cas-conflict.log"
 set +e
 transition_to_quick_argo >"$cas_conflict_log" 2>&1
@@ -481,31 +550,43 @@ snapshots=("${work_dir}"/.argo-transition.*)
     fail 'quick subscription CAS conflict did not report both recovery paths'
 [[ "$(command cat "$client_dir")" == concurrent-base-after-cas-conflict ]] || \
     fail 'quick subscription CAS conflict overwrote the concurrent base generation'
+[[ "$CAS_ROLLBACK_FILE_ARG" == "${work_dir}/.mock-argo-subscription-rollback" && \
+   "$CAS_ROLLBACK_OLD_GENERATION_ARG" == mock-old-generation && \
+   "$CAS_ROLLBACK_NEW_GENERATION_ARG" == mock-new-generation ]] || \
+    fail 'quick transition did not pass tracked old/new generations to CAS rollback'
+[[ "$subscription_https_enabled" -eq 0 ]] || \
+    fail 'late quick failure falsely re-enabled the removed HTTPS route'
 command rm -f -- "$ARGO_TRANSITION_SUBSCRIPTION_ROLLBACK_FILE"
 command rm -rf -- "${snapshots[0]}"
 CAS_ROLLBACK_STATUS=0
+CREDENTIAL_CLEANUP_FAIL=0
 disable_status=0
 
-# HTTPS disable rc=3 means the target state committed with retained recovery
-# evidence. The surrounding quick transition must finish its commit, preserve
-# that evidence, and return rc=3 instead of attempting an unsafe outer rollback.
+# HTTPS disable rc=3 means HTTPS was disabled but cleanup is pending. Preserve
+# that evidence and the fixed service; do not claim quick mode has committed.
 : > "$transition_log"
 publish_status=0
+subscription_https_enabled=1
 disable_status=3
 if transition_to_quick_argo >/dev/null 2>&1; then
     disable_cleanup_status=0
 else
     disable_cleanup_status=$?
 fi
-[[ "$disable_cleanup_status" -eq 3 ]] || \
+[[ "$disable_cleanup_status" -eq 2 ]] || \
     fail "HTTPS disable cleanup residue became rc ${disable_cleanup_status} during quick transition"
-grep -Fqx quick-service "$service_file" || \
-    fail 'HTTPS disable rc=3 rolled back the committed quick service'
+grep -Fqx fixed-service "$service_file" || \
+    fail 'HTTPS disable rc=3 changed the still-active fixed service'
+[[ "$subscription_https_enabled" -eq 0 ]] || \
+    fail 'HTTPS disable rc=3 did not retain its committed disabled state'
 [[ -d "$FRONTEND_RECOVERY_PATH" ]] || \
     fail 'HTTPS disable rc=3 discarded frontend recovery evidence'
 snapshots=("${work_dir}"/.argo-transition.*)
 [[ "${#snapshots[@]}" -eq 0 ]] || \
     fail 'HTTPS disable rc=3 retained an unrelated outer transition snapshot'
+if grep -Eq '^(systemctl |restart$|quick-domain$|publish-domain$)' "$transition_log"; then
+    fail 'HTTPS disable cleanup residue reached Argo activation or publication'
+fi
 command rm -rf -- "$FRONTEND_RECOVERY_PATH"
 FRONTEND_RECOVERY_PATH=''
 disable_status=0
@@ -516,10 +597,10 @@ ARGO_DOMAIN=fixed.example.com
 ARGO_AUTH=old-token
 ARGO_FIXED_READY=1
 ArgoDomain=fixed.example.com
+subscription_https_enabled=1
 
-# On success, the current user-selected preferred endpoint is retained. The
-# subscription commit precedes HTTPS cleanup so a publish failure is still a
-# fully recoverable rc=1; later failures use a generation-CAS rollback.
+# On success, the current user-selected preferred endpoint is retained. HTTPS
+# removal must precede activation/publication; later failures use generation CAS.
 : > "$transition_log"
 cat > "$client_dir" <<'EOF'
 vless://id@fixed.example.com:443?security=tls&sni=fixed.example.com&type=ws&host=fixed.example.com&path=%2Fvless-argo#Node-vless-ws-tls-argo
@@ -539,7 +620,7 @@ grep -Fq '@user-edge.example.com:8443?' "$client_dir" || fail 'user preferred en
 publish_line="$(grep -n '^publish-domain$' "$transition_log" | cut -d: -f1)"
 disable_line="$(grep -n '^disable-https$' "$transition_log" | cut -d: -f1)"
 [[ "$publish_line" =~ ^[0-9]+$ && "$disable_line" =~ ^[0-9]+$ ]] || fail 'transition log is incomplete'
-(( publish_line < disable_line )) || fail 'HTTPS was disabled before quick subscription publication'
+(( disable_line < publish_line )) || fail 'HTTPS was disabled after quick subscription publication'
 snapshots=("${work_dir}"/.argo-transition.*)
 [[ "${#snapshots[@]}" -eq 1 ]] || fail 'transition cleanup warning did not retain one secure snapshot'
 [[ "$cleanup_output" == *'已成功'*"${snapshots[0]}"* ]] || \

@@ -21,7 +21,8 @@ NEW
 red(){ :; }; green(){ :; }
 curl(){ local out=''; while (($#)); do if [[ $1 = -o ]]; then out=$2; shift 2; else shift; fi; done; cp "$d/new" "$out"; }
 ensure_warp_adapter(){ printf '%s\n' "$1" > "$d/root-seen"; return 1; }
-if update_local_manager "$root"; then exit 1; fi
-[[ $(cat "$manager") = old-manager && $(cat "$d/root-seen") = "$root" && ! -e "$manager.previous" ]]
+update_local_manager "$root"
+cmp "$d/new" "$manager"
+[[ $(cat "$manager.previous") = old-manager && ! -e "$d/root-seen" ]]
 [[ -z $(find "$(dirname "$manager")" -name '.sing-box.sh.new.*' -print -quit) ]]
-echo 'Manager update preserves old executable when companion preparation fails.'
+echo 'Manager updates independently of the optional WARP adapter and preserves its previous version.'

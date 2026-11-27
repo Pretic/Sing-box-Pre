@@ -38,6 +38,7 @@ ACTIVATE_FAMILY=''
 ACTIVATE_IP=''
 GENERATE_CALLS=0
 DELETE_CALLS=0
+BASELINE_FAMILIES=()
 
 red() { LOG+="red:$*"$'\n'; }
 yellow() { LOG+="yellow:$*"$'\n'; }
@@ -46,6 +47,7 @@ sleep() { :; }
 warp_endpoint_is_valid() { return 0; }
 extract_warp_endpoint() { printf '%s\n' '{}'; }
 probe_active_warp() {
+    BASELINE_FAMILIES+=("${1:-4}")
     case "${1:-4}" in
       4) WARP_PROBE_IP='198.51.100.10' ;;
       6) WARP_PROBE_IP='2001:db8::10' ;;
@@ -87,6 +89,7 @@ activate_warp_candidate() {
 
 rc=0; rotate_warp_identity_once || rc=$?
 [[ "$rc" == 6 && "$ACTIVATE_CALLS" == 0 && "$GENERATE_CALLS" == 5 ]] || fail 'same IPv4 silently fell back to IPv6'
+[[ "${BASELINE_FAMILIES[*]}" == 4 ]] || fail 'IPv4 rotation waited for unrelated IPv6 checks'
 LOG=''; ACTIVATE_CALLS=0; GENERATE_CALLS=0; DELETE_CALLS=0
 rc=0; rotate_warp_identity_once 6 || rc=$?
 [[ "$rc" == 6 && "$ACTIVATE_CALLS" == 0 ]] || fail 'unchanged IPv6 was called a changed exit'
@@ -104,4 +107,10 @@ auto_select_warp_candidate 134 6 || fail 'explicit IPv6 platform choice failed'
 LOG=''; ACTIVATE_CALLS=0; GENERATE_CALLS=0; PLATFORM_FAMILY=4
 if auto_select_warp_candidate 3; then fail 'unchanged IPv4 was presented as a new exit'; fi
 [[ "$ACTIVATE_CALLS" == 0 ]]
+# The activation child can observe another new address. Display that live IP.
+probe_warp_trace() { WARP_PROBE_IP=198.51.100.20; WARP_PROBE_STATE=on; }
+activate_warp_candidate() { printf '198.51.100.30\n' > "$1/activated-ip"; }
+LOG=''
+rotate_warp_identity_once 4
+[[ "$LOG" == *'198.51.100.10 -> 198.51.100.30'* ]] || fail 'rotation displayed the temporary candidate IP instead of the live exit'
 echo 'Explicit WARP family and observed exit-change tests passed.'

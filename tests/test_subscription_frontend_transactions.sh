@@ -30,6 +30,12 @@ required_functions=(
     get_nginx_subscription_paths
     classify_nginx_subscription_config
     validate_managed_subscription_runtime
+    select_nginx_http_subscription_path
+    resolve_subscription_source_url
+    resolve_installed_subscription_source_url
+    get_fixed_argo_subscription_domain
+    verify_started_https_subscription
+    upgrade_nginx_subscription_cache
     _configure_cf_https_subscription_locked
     configure_cf_https_subscription
     _disable_cf_https_subscription_locked

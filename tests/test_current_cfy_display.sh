@@ -63,4 +63,23 @@ change_argo_domain >/dev/null || fail 'missing optional results failed a committ
 show_current_cfy_results() { return 1; }
 change_argo_domain >/dev/null || fail 'display failure failed a committed refresh'
 change_argo_transition_subscription fixed new.example.com edge.example.com 443 1 >/dev/null || fail 'display failure failed a committed transition'
+
+# A previous quick Tunnel log survives a switch to a fixed systemd Tunnel.
+# Merely displaying nodes must not rewrite the fixed Host/SNI from that log.
+for name in get_latest_argo_domain update_vless_argo_domain_file update_argo_subscription_file; do
+    source /dev/stdin <<< "$(sed -n "/^${name}() {/,/^}/p" "$script")"
+done
+detect_argo_tunnel_mode() { [ "$ARGO_MODE" != unknown ] && printf '%s\n' "$ARGO_MODE"; }
+mutate_base_subscription() { local callback="$1"; shift; "$callback" "$client_dir" "$@"; }
+printf 'INF https://old-quick.trycloudflare.com\n' > "$work_dir/argo.log"
+fixed='vless://fixture@edge.example.com:443?sni=fixed.example.com&host=fixed.example.com&path=%2Fvless-argo#fixed'
+for ARGO_MODE in local remote unknown; do
+    printf '%s\n' "$fixed" > "$client_dir"
+    check_nodes >/dev/null
+    [[ "$(cat "$client_dir")" == "$fixed" ]] || fail "$ARGO_MODE display replaced the fixed Tunnel domain from a stale log"
+done
+ARGO_MODE=quick
+check_nodes >/dev/null
+[[ "$(cat "$client_dir")" == *'sni=old-quick.trycloudflare.com&host=old-quick.trycloudflare.com'* ]] ||
+    fail 'quick Tunnel display no longer synchronizes its current domain'
 printf 'Current cfy display tests passed.\n'
